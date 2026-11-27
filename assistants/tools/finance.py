@@ -1,7 +1,8 @@
 """財務助手（預設名字：錢董）的工具：報價、持倉、交易、價格警報、記帳、預算。金額單位：台股/記帳為 TWD，美股為 USD。"""
 from __future__ import annotations
 
-from datetime import date
+import json
+from datetime import date, datetime, timedelta
 
 from ..quotes import normalize
 from .base import Tool, ToolContext
@@ -103,6 +104,123 @@ async def portfolio(ctx: ToolContext) -> str:
     return await portfolio_text(ctx)
 
 
+async def portfolio_day(ctx: ToolContext, market: str | None = None) -> dict:
+    """持倉今日變動（台幣）。market=TW/US 只算該市場。"""
+    rows = ctx.db.query("SELECT * FROM holdings" + (" WHERE market=?" if market else ""), (market,) if market else ())
+    out = {"value": 0.0, "day": 0.0, "count": len(rows), "movers": []}
+    if not rows:
+        return out
+    quotes = await ctx.quotes.get([r["symbol"] for r in rows])
+    fx = await ctx.quotes.usd_twd() if any(r["currency"] == "USD" for r in rows) else 1.0
+    for r in rows:
+        q = quotes.get(r["symbol"])
+        if not q:
+            continue
+        rate = 1.0 if r["currency"] == "TWD" else (fx or 0)
+        out["value"] += r["shares"] * q.price * rate
+        if q.prev_close:
+            out["day"] += r["shares"] * (q.price - q.prev_close) * rate
+        if q.change_pct is not None and abs(q.change_pct) >= ctx.settings.notable_move_pct:
+            out["movers"].append(q.line())
+    return out
+
+
+# ---------- 配息與現金流 ----------
+
+
+async def dividend_calendar(ctx: ToolContext, days: int = 90) -> str:
+    rows = ctx.db.query("SELECT * FROM holdings ORDER BY symbol")
+    if not rows:
+        return "目前沒有持倉紀錄"
+    held = {r["symbol"]: r for r in rows}
+    today = ctx.now().date()
+    upcoming = await ctx.market.upcoming_dividends(list(held), days)
+    lines = [f"未來 {days} 天的除息："]
+    total = {"TWD": 0.0, "USD": 0.0}
+    for d in upcoming:
+        h = held[d.symbol]
+        tag = "已公告" if d.confirmed else "預估"
+        if d.amount:
+            income = d.amount * h["shares"]
+            total[h["currency"]] += income
+            lines.append(f"- {d.ex_date:%m/%d}（{tag}）{d.symbol} 每股 {d.amount:g} × {h['shares']:g} 股 ≈ "
+                         f"{h['currency']} {income:,.0f}")
+        else:
+            lines.append(f"- {d.ex_date:%m/%d}（{tag}）{d.symbol} 金額未定")
+    if len(lines) == 1:
+        lines.append("- （沒有）")
+    lines.append("合計：" + "、".join(f"{c} {v:,.0f}" for c, v in total.items() if v) if any(total.values())
+                 else "合計：—")
+    # 近一年配息與殖利率
+    bars = await ctx.market.history(list(held))
+    quotes = await ctx.quotes.get(list(held))
+    lines.append("近一年配息（每股）／現金殖利率／你的年股息：")
+    from ..market import trailing_dividends
+    for s, h in held.items():
+        b, q = bars.get(s), quotes.get(s)
+        if not b or not b.dividends:
+            continue
+        per = trailing_dividends(b, today)
+        if not per:
+            continue
+        yld = f"{per / q.price * 100:.2f}%" if q else "?"
+        lines.append(f"- {s}：{per:g}／{yld}／{h['currency']} {per * h['shares']:,.0f}")
+    lines.append("（預估依過去一年的配息頻率與金額推算，實際以公告為準；台股股息約在除息後 1 個月內入帳）")
+    return "\n".join(lines)
+
+
+async def cashflow_forecast(ctx: ToolContext) -> str:
+    now = ctx.now()
+    month = now.strftime("%Y-%m")
+    cur = {r["kind"]: r["s"] for r in ctx.db.query(
+        "SELECT kind, SUM(amount) s FROM ledger WHERE substr(entry_date,1,7)=? GROUP BY kind", (month,))}
+    first = now.date().replace(day=1)
+    prev_months = []
+    d = first
+    for _ in range(3):
+        d = (d - timedelta(days=1)).replace(day=1)
+        prev_months.append(d.strftime("%Y-%m"))
+    hist = ctx.db.query(
+        "SELECT substr(entry_date,1,7) m, kind, SUM(amount) s FROM ledger WHERE substr(entry_date,1,7) IN (?,?,?) "
+        "GROUP BY m, kind", tuple(prev_months))
+    months_with_data = {r["m"] for r in hist}
+    n = len(months_with_data) or 1
+    avg_exp = sum(r["s"] for r in hist if r["kind"] == "expense") / n
+    avg_inc = sum(r["s"] for r in hist if r["kind"] == "income") / n
+    lines = [f"{month} 至今：收入 NT${cur.get('income', 0):,.0f}，支出 NT${cur.get('expense', 0):,.0f}"]
+    if months_with_data:
+        lines.append(f"前 {len(months_with_data)} 個月平均：收入 NT${avg_inc:,.0f}，支出 NT${avg_exp:,.0f}，"
+                     f"結餘 NT${avg_inc - avg_exp:+,.0f}")
+        remaining = max(avg_exp - cur.get("expense", 0), 0)
+        lines.append(f"依平均，本月剩下可能還會花 NT${remaining:,.0f}")
+    else:
+        lines.append("前幾個月還沒有記帳資料，無法估平均")
+    if ctx.market and ctx.db.query("SELECT 1 FROM holdings LIMIT 1"):
+        held = {r["symbol"]: r for r in ctx.db.query("SELECT * FROM holdings")}
+        divs = await ctx.market.upcoming_dividends(list(held), 60)
+        twd = sum((x.amount or 0) * held[x.symbol]["shares"] for x in divs if held[x.symbol]["currency"] == "TWD")
+        if twd:
+            lines.append(f"未來 60 天預估除息的台股股息：NT${twd:,.0f}（入帳約晚 1 個月）")
+    return "\n".join(lines)
+
+
+async def technical_check(ctx: ToolContext, symbols: list[str]) -> str:
+    from ..market import technical_signals
+    bars = await ctx.market.history(symbols[:20])
+    lines = []
+    for s, b in bars.items():
+        if not b:
+            lines.append(f"{s}：查不到日線資料")
+            continue
+        sig = technical_signals(b)
+        from ..market import sma
+        ma20, ma60 = sma(b.closes, 20), sma(b.closes, 60)
+        hi, lo = max(b.closes), min(b.closes)
+        lines.append(f"{s} 收盤 {b.closes[-1]:,.2f}（{b.dates[-1]:%m/%d}）｜月線 {ma20 or 0:,.2f}｜季線 {ma60 or 0:,.2f}｜"
+                     f"一年高低 {hi:,.2f}／{lo:,.2f}" + (f"\n  訊號：{'、'.join(sig)}" if sig else ""))
+    return "\n".join(lines) or "沒有資料"
+
+
 # ---------- 價格警報 ----------
 
 
@@ -144,6 +262,109 @@ async def check_alerts(ctx: ToolContext) -> list[str]:
             out.append(f"🚨 {r['symbol']} 已{word} {r['price']:,.2f}！現價 {q.line()}"
                        + (f"\n備註：{r['note']}" if r["note"] else ""))
     return out
+
+
+# ---------- 波段追蹤（從高點回落／從低點反彈） ----------
+# 純程式檢查，不經過 AI：每次檢查價格時更新高低點，跨過門檻就通知一次。
+# 創新高 → 回落的門檻重新計算；創新低 → 反彈的門檻重新計算。
+# 波段轉折：回落觸發通知時，反彈改從這段的低點（現價）起算；反彈觸發時，回落改從這段的高點起算。
+
+
+async def track_swing(ctx: ToolContext, symbols: list[str], levels: list[float] | None = None) -> str:
+    levels = sorted({round(float(x), 2) for x in (levels or [5, 10, 15]) if 0 < float(x) < 100})
+    if not levels:
+        return "門檻必須介於 0 到 100（%）"
+    syms = [normalize(x)[0] for x in symbols][:30]
+    quotes = await ctx.quotes.get(syms)
+    now = ctx.now().isoformat()
+    out = []
+    for sym in syms:
+        q = quotes.get(sym)
+        price = q.price if q else None
+        ctx.db.execute(
+            "INSERT INTO trackers(symbol, levels, peak, peak_at, trough, trough_at, dd_hit, ru_hit, created_at) "
+            "VALUES (?,?,?,?,?,?,'[]','[]',?) ON CONFLICT(symbol) DO UPDATE SET levels=excluded.levels, "
+            "peak=excluded.peak, peak_at=excluded.peak_at, trough=excluded.trough, trough_at=excluded.trough_at, "
+            "dd_hit='[]', ru_hit='[]'",
+            (sym, json.dumps(levels), price, now if price else None, price, now if price else None, now))
+        out.append(f"{sym}（起始價 {price:,.2f}）" if price else f"{sym}（暫時查不到報價，下次檢查時開始）")
+    lv = "／".join(f"{x:g}%" for x in levels)
+    return f"開始波段追蹤：{'、'.join(out)}\n從高點回落或從低點反彈 {lv} 時通知（每 {ctx.settings.alert_check_minutes} 分鐘檢查，不耗 token）"
+
+
+def untrack_swing(ctx: ToolContext, symbols: list[str]) -> str:
+    if symbols == ["all"]:
+        n = ctx.db.execute("DELETE FROM trackers").rowcount
+        return f"已停止全部波段追蹤（{n} 檔）"
+    n = sum(ctx.db.execute("DELETE FROM trackers WHERE symbol=?", (normalize(x)[0],)).rowcount for x in symbols)
+    return f"已停止 {n} 檔的波段追蹤"
+
+
+async def list_tracking(ctx: ToolContext) -> str:
+    rows = ctx.db.query("SELECT * FROM trackers ORDER BY symbol")
+    if not rows:
+        return "目前沒有波段追蹤"
+    quotes = await ctx.quotes.get([r["symbol"] for r in rows])
+    lines = []
+    for r in rows:
+        q = quotes.get(r["symbol"])
+        lv = "／".join(f"{x:g}%" for x in json.loads(r["levels"]))
+        if not q or not r["peak"]:
+            lines.append(f"{r['symbol']}（{lv}）：等待報價")
+            continue
+        dd = (r["peak"] - q.price) / r["peak"] * 100
+        ru = (q.price - r["trough"]) / r["trough"] * 100
+        lines.append(f"{r['symbol']} 現價 {q.price:,.2f}｜高點 {r['peak']:,.2f}（回落 {dd:.1f}%）｜"
+                     f"低點 {r['trough']:,.2f}（反彈 {ru:.1f}%）｜門檻 {lv}")
+    return "\n".join(lines)
+
+
+def _day(iso: str | None, tz) -> str:
+    return f"{datetime.fromisoformat(iso).astimezone(tz):%m/%d}" if iso else "?"
+
+
+async def check_trackers(ctx: ToolContext) -> list[str]:
+    rows = ctx.db.query("SELECT * FROM trackers")
+    if not rows:
+        return []
+    quotes = await ctx.quotes.get([r["symbol"] for r in rows])
+    now, tz, out = ctx.now().isoformat(), ctx.settings.tz, []
+    for r in rows:
+        q = quotes.get(r["symbol"])
+        if not q:
+            continue
+        p = q.price
+        levels = json.loads(r["levels"])
+        peak, peak_at, trough, trough_at = r["peak"], r["peak_at"], r["trough"], r["trough_at"]
+        dd_hit, ru_hit = set(json.loads(r["dd_hit"])), set(json.loads(r["ru_hit"]))
+        if peak is None or p > peak:
+            peak, peak_at, dd_hit = p, now, set()
+        if trough is None or p < trough:
+            trough, trough_at, ru_hit = p, now, set()
+        dd = (peak - p) / peak * 100
+        ru = (p - trough) / trough * 100
+        new_dd = [x for x in levels if dd >= x and x not in dd_hit]
+        new_ru = [x for x in levels if ru >= x and x not in ru_hit]
+        name = f" {q.name}" if q.name else ""
+        if new_dd:
+            dd_hit.update(new_dd)
+            out.append(f"📉 {r['symbol']}{name} 從高點 {peak:,.2f}（{_day(peak_at, tz)}）回落 **{dd:.1f}%**"
+                       f"（跨過 {max(new_dd):g}%），現價 {p:,.2f}")
+            trough, trough_at, ru_hit = p, now, set()  # 反彈從這段低點起算
+        elif new_ru:
+            ru_hit.update(new_ru)
+            out.append(f"📈 {r['symbol']}{name} 從低點 {trough:,.2f}（{_day(trough_at, tz)}）反彈 **{ru:.1f}%**"
+                       f"（跨過 {max(new_ru):g}%），現價 {p:,.2f}")
+            peak, peak_at, dd_hit = p, now, set()  # 回落從這段高點起算
+        ctx.db.execute("UPDATE trackers SET peak=?, peak_at=?, trough=?, trough_at=?, dd_hit=?, ru_hit=? WHERE symbol=?",
+                       (peak, peak_at, trough, trough_at, json.dumps(sorted(dd_hit)), json.dumps(sorted(ru_hit)),
+                        r["symbol"]))
+    return out
+
+
+def clear_alerts(ctx: ToolContext) -> str:
+    n = ctx.db.execute("DELETE FROM alerts WHERE active=1").rowcount
+    return f"已刪除 {n} 筆固定價位警報"
 
 
 # ---------- 記帳與預算（新台幣） ----------
@@ -246,6 +467,23 @@ FINANCE_TOOLS = [
          ["symbol", "op", "price"], add_alert),
     Tool("list_alerts", "列出啟用中的價格警報。", {}, [], list_alerts),
     Tool("delete_alert", "刪除價格警報。", {"alert_id": {"type": "integer"}}, ["alert_id"], delete_alert),
+    Tool("clear_alerts", "一次刪除全部啟用中的固定價位警報。", {}, [], clear_alerts),
+    Tool("track_swing",
+         "波段追蹤：持續記錄股價的最高點與最低點，從高點回落或從低點反彈達到門檻（%）時通知主人；"
+         "創新高／新低後重新計算，每段漲跌都會再通知。主人要「從高點／低點波動 X% 通知」時用這個，不要用固定價位警報。"
+         "對已追蹤的股票再呼叫一次會以現價重新開始。",
+         {"symbols": {"type": "array", "items": {"type": "string"}, "description": "代號列表"},
+          "levels": {"type": "array", "items": {"type": "number"}, "description": "門檻百分比，預設 [5, 10, 15]"}},
+         ["symbols"], track_swing),
+    Tool("untrack_swing", "停止波段追蹤。symbols=[\"all\"] 代表全部停止。",
+         {"symbols": {"type": "array", "items": {"type": "string"}}}, ["symbols"], untrack_swing),
+    Tool("dividend_calendar", "持股的配息行事曆：未來除息日（已公告或依歷史預估）、每股金額、預估可領股息、近一年殖利率。",
+         {"days": {"type": "integer", "description": "往後看幾天，預設 90"}}, [], dividend_calendar),
+    Tool("cashflow_forecast", "現金流預估：本月收支、前幾個月平均、本月剩餘預估支出、未來 60 天預估股息。", {}, [],
+         cashflow_forecast),
+    Tool("technical_check", "查詢股票的技術面：月線、季線、一年高低點，以及最新的技術訊號（新高新低、站上/跌破季線、爆量）。",
+         {"symbols": {"type": "array", "items": {"type": "string"}}}, ["symbols"], technical_check),
+    Tool("list_tracking", "列出波段追蹤中的股票：目前的高點、低點、回落與反彈幅度。", {}, [], list_tracking),
     Tool("add_ledger", "記一筆帳（新台幣）。",
          {"amount": {"type": "number"},
           "category": {"type": "string", "description": "類別，盡量沿用既有類別，如 餐飲、交通、購物、娛樂、居住、薪資"},

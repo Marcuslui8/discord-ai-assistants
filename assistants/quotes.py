@@ -15,7 +15,8 @@ import aiohttp
 log = logging.getLogger(__name__)
 
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"}
-YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1d&interval=5m"
+YAHOO_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+YAHOO = YAHOO_BASE + "?range=1d&interval=5m"
 TWSE = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={channels}"
 CACHE_SECONDS = 60
 TW_SYMBOL = re.compile(r"^\d{4,6}[A-Z]?$")
@@ -29,6 +30,7 @@ class Quote:
     prev_close: float | None
     currency: str
     name: str = ""
+    market_time: int | None = None  # 報價時間（epoch 秒）；用來判斷是哪個交易日
 
     @property
     def change_pct(self) -> float | None:
@@ -67,7 +69,7 @@ def parse_yahoo(data: dict, symbol: str, market: str) -> Quote | None:
     prev = meta.get("previousClose") or meta.get("chartPreviousClose")
     return Quote(symbol, market, float(price), float(prev) if prev else None,
                  meta.get("currency") or ("TWD" if market == "TW" else "USD"),
-                 meta.get("shortName") or meta.get("longName") or "")
+                 meta.get("shortName") or meta.get("longName") or "", meta.get("regularMarketTime"))
 
 
 def parse_twse(data: dict, symbol: str) -> Quote | None:
@@ -91,34 +93,106 @@ def _num(v) -> float | None:
         return None
 
 
+def parse_twse_all(data: dict) -> dict[str, tuple[Quote, str]]:
+    """證交所即時資訊（可一次查多檔）→ {代號: (Quote, 'tse' 或 'otc')}。"""
+    out = {}
+    for row in data.get("msgArray") or []:
+        code = row.get("c")
+        q = parse_twse({"msgArray": [row]}, code) if code else None
+        if q:
+            try:
+                q.market_time = int(row.get("tlong")) // 1000
+            except (TypeError, ValueError):
+                pass
+            out[code] = (q, row.get("ex") or "tse")
+    return out
+
+
+YAHOO_HOSTS = ("query1", "query2")
+YAHOO_GAP_SECONDS = 0.6       # Yahoo 請求之間的間隔
+YAHOO_COOLDOWN_SECONDS = 600  # 被限流（429）後暫停多久
+
+
 class QuoteService:
+    """報價服務。台股即時價優先用證交所（一次請求查全部），Yahoo 只當備援；
+    Yahoo 請求一次只發一個、彼此間隔，被限流就暫停一段時間，避免被封鎖。"""
+
     def __init__(self, session_factory=None):
         self._cache: dict[str, tuple[float, Quote]] = {}
         self._session_factory = session_factory or (lambda: aiohttp.ClientSession(
             headers=UA, timeout=aiohttp.ClientTimeout(total=15)))
+        self._yahoo_lock = asyncio.Lock()
+        self._yahoo_last = 0.0
+        self._yahoo_cool_until = 0.0
+        self.suffix: dict[str, str] = {}  # 台股代號 → ".TW"（上市）或 ".TWO"（上櫃）
 
     async def _get_json(self, session, url: str) -> dict | None:
+        status, data = await self._request(session, url)
+        return data
+
+    async def _request(self, session, url: str) -> tuple[int, dict | None]:
         try:
             async with session.get(url) as r:
                 if r.status != 200:
                     log.warning("報價 %s → HTTP %s", url, r.status)
-                    return None
-                return await r.json(content_type=None)
+                    return r.status, None
+                return 200, await r.json(content_type=None)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             log.warning("報價 %s 失敗：%s", url, e)
-            return None
+            return 0, None
 
-    async def _fetch(self, session, symbol: str, market: str) -> Quote | None:
-        if market == "US":
-            data = await self._get_json(session, YAHOO.format(symbol=symbol))
-            return parse_yahoo(data, symbol, "US") if data else None
-        for suffix in (".TW", ".TWO"):  # 上市、上櫃
-            data = await self._get_json(session, YAHOO.format(symbol=symbol + suffix))
-            q = parse_yahoo(data, symbol, "TW") if data else None
+    @property
+    def yahoo_cooling(self) -> bool:
+        return time.monotonic() < self._yahoo_cool_until
+
+    async def yahoo(self, session, path_url: str) -> tuple[int, dict | None]:
+        """呼叫 Yahoo（path_url 是 query1 的網址）。回傳 (HTTP 狀態, JSON)；限流時回傳 429。"""
+        if self.yahoo_cooling:
+            return 429, None
+        async with self._yahoo_lock:
+            for host in YAHOO_HOSTS:
+                wait = self._yahoo_last + YAHOO_GAP_SECONDS - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._yahoo_last = time.monotonic()
+                status, data = await self._request(session, path_url.replace("query1", host, 1))
+                if status != 429:
+                    return status, data
+            self._yahoo_cool_until = time.monotonic() + YAHOO_COOLDOWN_SECONDS
+            log.warning("Yahoo 限流，暫停 %d 分鐘", YAHOO_COOLDOWN_SECONDS // 60)
+            return 429, None
+
+    def tw_candidates(self, symbol: str) -> list[str]:
+        known = self.suffix.get(symbol)
+        return [symbol + known] if known else [symbol + ".TW", symbol + ".TWO"]
+
+    async def _twse_batch(self, session, symbols: list[str]) -> dict[str, Quote]:
+        if not symbols:
+            return {}
+        chans = []
+        for sym in symbols:
+            ex = {".TW": ["tse"], ".TWO": ["otc"]}.get(self.suffix.get(sym, ""), ["tse", "otc"])
+            chans += [f"{e}_{sym.lower()}.tw" for e in ex]
+        out = {}
+        for i in range(0, len(chans), 40):  # 網址不要太長
+            data = await self._get_json(session, TWSE.format(channels="|".join(chans[i:i + 40])))
+            for code, (q, ex) in (parse_twse_all(data) if data else {}).items():
+                out[code] = q
+                self.suffix[code] = ".TWO" if ex == "otc" else ".TW"
+        return out
+
+    async def _yahoo_quote(self, session, symbol: str, market: str) -> Quote | None:
+        candidates = [symbol] if market == "US" else self.tw_candidates(symbol)
+        for ysym in candidates:
+            status, data = await self.yahoo(session, YAHOO.format(symbol=ysym))
+            if status == 429:
+                return None
+            q = parse_yahoo(data, symbol, market) if data else None
             if q:
+                if market == "TW":
+                    self.suffix[symbol] = ysym[len(symbol):]
                 return q
-        data = await self._get_json(session, TWSE.format(channels=f"tse_{symbol.lower()}.tw|otc_{symbol.lower()}.tw"))
-        return parse_twse(data, symbol) if data else None
+        return None
 
     async def get(self, symbols: list[str]) -> dict[str, Quote | None]:
         """回傳 {代號: Quote 或 None}，代號已正規化。"""
@@ -130,15 +204,16 @@ class QuoteService:
             hit = self._cache.get(sym)
             if hit and now - hit[0] < CACHE_SECONDS:
                 out[sym] = hit[1]
-            else:
+            elif (sym, market) not in todo:
                 todo.append((sym, market))
         if todo:
             async with self._session_factory() as session:
-                results = await asyncio.gather(*(self._fetch(session, s, m) for s, m in todo))
-            for (sym, _), q in zip(todo, results):
-                out[sym] = q
-                if q:
-                    self._cache[sym] = (time.monotonic(), q)
+                found = await self._twse_batch(session, [s for s, m in todo if m == "TW"])
+                for sym, market in todo:
+                    q = found.get(sym) or await self._yahoo_quote(session, sym, market)
+                    out[sym] = q
+                    if q:
+                        self._cache[sym] = (time.monotonic(), q)
         return out
 
     async def usd_twd(self) -> float | None:

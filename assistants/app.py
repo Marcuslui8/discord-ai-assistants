@@ -13,6 +13,7 @@ import discord
 from .brain import Brain
 from .config import Settings
 from .db import DB
+from .market import MarketData, technical_signals
 from .notion import NotionSync
 from .quotes import QuoteService
 from .scheduler import DailyJob, IntervalJob, Scheduler, reminder_text
@@ -20,7 +21,9 @@ from .tools import ToolContext
 from .tools.butler import BUTLER_TOOLS, events_between, fmt_event, open_todos
 from .tools.common import common_tools
 from .tools.work import WORK_TOOLS, event_line, notification, recent_events, store_event
-from .tools.finance import FINANCE_TOOLS, check_alerts, ledger_summary, list_alerts, portfolio_text
+from .tools.finance import (FINANCE_TOOLS, check_alerts, check_trackers, dividend_calendar, ledger_summary,
+                            list_alerts, portfolio_day, portfolio_text)
+from .usage import summary as usage_summary
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +31,7 @@ def agent_tools(agent: str, settings: Settings) -> list:
     extra = {"butler": BUTLER_TOOLS, "finance": FINANCE_TOOLS,
              "work": WORK_TOOLS if settings.office_enabled else []}[agent]
     return common_tools(agent, settings) + extra
-HISTORY_LIMIT = 20
+HISTORY_LIMIT = {"butler": 20, "finance": 10, "work": 20}  # 財務每次都即時查資料，不需要長歷史
 WEEKDAYS = frozenset(range(5))  # 週一到週五
 
 
@@ -60,7 +63,7 @@ class Assistant:
         return ToolContext(self.agent, self.app.db, self.app.settings, self.app.now,
                            self.app.ask_agent if allow_ask else None, self.app.quotes,
                            self.app.office_send if self.relay else None,
-                           self.app.actions if allow_ask else None)
+                           self.app.actions if allow_ask else None, self.app.market)
 
     async def on_ready(self) -> None:
         names = self.app.settings.channels
@@ -133,7 +136,7 @@ class Assistant:
         if not text:
             return
         async with self.lock, msg.channel.typing():
-            history = self.app.db.recent_messages(self.agent, msg.channel.id, HISTORY_LIMIT)
+            history = self.app.db.recent_messages(self.agent, msg.channel.id, HISTORY_LIMIT[self.agent])
             try:
                 reply = await self.brain.think(self.ctx(), history, text)
             except anthropic.APIError as e:
@@ -171,6 +174,7 @@ class App:
         self.db = DB(settings.db_path)
         self.claude = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
         self.quotes = QuoteService()
+        self.market = MarketData(self.quotes, settings.tz)
         self.pending: dict[str, asyncio.Future] = {}
         self.notion = NotionSync(self.db, settings.notion_token, settings.notion_parent_page, self.quotes, self.now)
         self.actions = {"weekly_report": self.weekly_report, "notion_sync": self.notion_sync_now,
@@ -241,12 +245,25 @@ class App:
             self._day_data(self.now().date() + timedelta(days=1)))
 
     # ---- 財務的定時匯報 ----
-    def _has_holdings(self) -> bool:
-        return bool(self.db.query("SELECT 1 FROM holdings LIMIT 1"))
+    def _has_holdings(self, market: str | None = None) -> bool:
+        sql = "SELECT 1 FROM holdings" + (" WHERE market=?" if market else "") + " LIMIT 1"
+        return bool(self.db.query(sql, (market,) if market else ()))
 
-    async def _finance_data(self, *, ledger_month: str | None = None, trades: bool = False) -> str:
+    def _today_key(self, name: str) -> str:
+        return f"{name}:{self.now().date().isoformat()}"
+
+    async def _finance_data(self, *, ledger_month: str | None = None, trades: bool = False,
+                            dividends: bool = False) -> str:
         ctx = self.assistants["finance"].ctx(allow_ask=False)
         parts = ["持倉：", await portfolio_text(ctx), "", "價格警報：", list_alerts(ctx)]
+        signals = self.db.get_kv(self._today_key("signals"))
+        if signals:
+            parts += ["", "今日技術訊號：", signals]
+        if dividends:
+            try:
+                parts += ["", "配息：", await dividend_calendar(ctx, 30)]
+            except Exception:
+                log.exception("配息資料取得失敗")
         if ledger_month:
             parts += ["", "收支：", ledger_summary(ctx, ledger_month)]
         if trades:
@@ -256,23 +273,123 @@ class App:
                                           f"{r['shares']:g} 股 @ {r['price']:,.2f}" for r in rows] or ["- （沒有）"])
         return "\n".join(parts)
 
+    async def _finance_report(self, market: str, title: str, instruction: str) -> None:
+        """有事才請 AI 寫；沒事就發一行程式產生的摘要（不耗 token）。"""
+        ctx = self.assistants["finance"].ctx(allow_ask=False)
+        day = await portfolio_day(ctx, market)
+        reasons = []
+        if day["movers"]:
+            reasons.append("漲跌超過門檻：" + "；".join(day["movers"]))
+        if self.db.get_kv(self._today_key("triggered")):
+            reasons.append("今天有警報或波段通知")
+        if self.db.get_kv(self._today_key("signals")):
+            reasons.append("今天有技術訊號")
+        if self.db.get_kv(self._today_key("exdiv_soon")):
+            reasons.append("近期有持股除息")
+        fin = self.assistants["finance"]
+        if reasons:
+            await fin.report(f"{instruction}\n需要特別說明的原因：{'；'.join(reasons)}", await self._finance_data())
+            return
+        pct = day["day"] / (day["value"] - day["day"]) * 100 if day["value"] - day["day"] else 0
+        await fin.post_home(f"📊 {title}：持倉今日 {day['day']:+,.0f} 元（{pct:+.2f}%），市值 {day['value']:,.0f} 元，"
+                            f"無異常。", mention=False)
+
     async def finance_tw_pre(self) -> None:
         if self._has_holdings():
-            await self.assistants["finance"].report(
-                "現在是早上，台股即將開盤。請寫晨間財經快報：昨夜美股持股表現、今天台股持股要注意什麼、接近警報價位的股票。精簡有重點。",
-                await self._finance_data())
+            await self._finance_report(None, "晨間快報",
+                                       "現在是早上，台股即將開盤。請寫晨間財經快報：昨夜美股持股表現、今天台股持股要注意什麼、"
+                                       "接近警報價位或除息的股票。精簡有重點。")
 
     async def finance_tw_close(self) -> None:
-        if self._has_holdings():
-            await self.assistants["finance"].report(
-                "台股剛收盤。請寫台股收盤報告：台股持股今日漲跌與損益、表現最好與最差的持股、需要留意的地方。",
-                await self._finance_data())
+        if self._has_holdings("TW"):
+            await self._finance_report("TW", "台股收盤",
+                                       "台股剛收盤。請寫台股收盤報告：台股持股今日漲跌與損益、表現最好與最差的持股、需要留意的地方。")
 
     async def finance_us_pre(self) -> None:
-        if self._has_holdings():
-            await self.assistants["finance"].report(
-                "美股今晚即將開盤。請寫美股盤前提醒：美股持股前一交易日表現、今晚要留意的持股與警報價位。",
-                await self._finance_data())
+        if self._has_holdings("US"):
+            await self._finance_report("US", "美股盤前",
+                                       "美股今晚即將開盤。請寫美股盤前提醒：美股持股前一交易日表現、今晚要留意的持股與警報價位。")
+
+    def _watchlist(self, market: str | None = None) -> list[str]:
+        rows = self.db.query("SELECT symbol, market FROM holdings")
+        syms = {r["symbol"]: r["market"] for r in rows}
+        from .quotes import normalize
+        for r in self.db.query("SELECT symbol FROM trackers"):
+            syms.setdefault(r["symbol"], normalize(r["symbol"])[1])
+        return sorted(s for s, m in syms.items() if market is None or m == market)
+
+    async def tech_signals(self, market: str) -> None:
+        """收盤後檢查技術訊號（純程式），有訊號才通知。"""
+        syms = self._watchlist(market)
+        if not syms:
+            return
+        bars = await self.market.history(syms)
+        lines = []
+        for s_, b in bars.items():
+            if not b:
+                continue
+            for sig in technical_signals(b):
+                lines.append(f"• {s_} {sig}")
+        if lines:
+            key = self._today_key("signals")
+            prev = self.db.get_kv(key)
+            self.db.set_kv(key, "\n".join(filter(None, [prev, *lines])))
+            await self.assistants["finance"].post_home("📐 技術訊號（" + ("台股" if market == "TW" else "美股") + "）\n"
+                                                       + "\n".join(lines))
+
+    async def tech_signals_tw(self) -> None:
+        await self.tech_signals("TW")
+
+    async def tech_signals_us(self) -> None:
+        await self.tech_signals("US")
+
+    async def dividend_remind(self) -> None:
+        """已公告的除息日：前一天提醒（純程式）。"""
+        held = {r["symbol"]: r for r in self.db.query("SELECT * FROM holdings")}
+        if not held:
+            return
+        upcoming = await self.market.upcoming_dividends(list(held), 7)
+        today = self.now().date()
+        soon = [d for d in upcoming if d.confirmed and 0 < (d.ex_date - today).days <= 3]
+        if soon:
+            self.db.set_kv(f"exdiv_soon:{(today + timedelta(days=1)).isoformat()}", "1")
+        lines = []
+        for d in upcoming:
+            if not d.confirmed or (d.ex_date - today).days != 1:
+                continue
+            h = held[d.symbol]
+            amt = f"每股 {d.amount:g}，你持有 {h['shares']:g} 股，預估股息 {h['currency']} {d.amount * h['shares']:,.0f}" \
+                if d.amount else "金額未定"
+            lines.append(f"💰 明天（{d.ex_date:%m/%d}）{d.symbol} 除息：{amt}。今天收盤前持有才領得到。")
+        if lines:
+            await self.assistants["finance"].post_home("\n".join(lines))
+
+    async def news_check(self, ctx) -> None:
+        """持股或追蹤中的股票大漲大跌時，上網找原因（每檔每個交易日一次，每天最多 N 次）。"""
+        syms = self._watchlist()
+        if not syms:
+            return
+        quotes = await self.quotes.get(syms)
+        count_key = self._today_key("news_count")
+        for sym, q in quotes.items():
+            if not q or q.change_pct is None or abs(q.change_pct) < self.settings.news_move_pct:
+                continue
+            day = (datetime.fromtimestamp(q.market_time, self.settings.tz).date() if q.market_time
+                   else self.now().date())
+            key = f"news:{sym}:{day.isoformat()}"
+            used = int(self.db.get_kv(count_key) or 0)
+            if self.db.get_kv(key) or used >= self.settings.news_daily_limit:
+                continue
+            self.db.set_kv(key, "1")
+            self.db.set_kv(count_key, str(used + 1))
+            word = "大漲" if q.change_pct > 0 else "大跌"
+            fin = self.assistants["finance"]
+            answer = await fin.brain.research(
+                fin.ctx(allow_ask=False),
+                f"{sym} {q.name} 最近一個交易日{word} {q.change_pct:+.1f}%（現價 {q.price:,.2f} {q.currency}）。"
+                "請上網搜尋最可能的原因，用 3 句以內的繁體中文說明，並附上消息來源名稱。找不到明確原因就直說不確定，不要猜。")
+            if answer:
+                await fin.post_home(f"🔎 {sym} {word} {q.change_pct:+.1f}%，可能原因：\n{answer}")
 
     async def finance_monthly(self) -> None:
         last = (self.now().date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
@@ -282,8 +399,17 @@ class App:
             ledger_summary(ctx, last), deep=True)
 
     async def finance_alerts(self) -> None:
-        for msg in await check_alerts(self.assistants["finance"].ctx(allow_ask=False)):
-            await self.assistants["finance"].post_home(msg)
+        """固定價位警報＋波段追蹤（純程式）；大漲大跌時才上網找原因。"""
+        ctx = self.assistants["finance"].ctx(allow_ask=False)
+        msgs = await check_alerts(ctx) + await check_trackers(ctx)
+        if msgs:
+            self.db.set_kv(self._today_key("triggered"), "1")
+            await self.assistants["finance"].post_home("\n".join(msgs))
+        if self.settings.news_daily_limit > 0:
+            try:
+                await self.news_check(ctx)
+            except Exception:
+                log.exception("新聞搜尋失敗")
 
     # ---- Notion 同步 ----
     async def notion_sync(self) -> None:
@@ -309,6 +435,8 @@ class App:
         lines += ["本週完成的待辦："] + ([f"- {t['title']}" for t in done] or ["- （沒有）"])
         lines += ["未完成待辦："] + ([f"- #{t['id']} {t['title']}" + (f"（期限 {t['due_date']}）" if t["due_date"] else "")
                                 for t in open_todos(ctx)] or ["- （沒有）"])
+        lines += ["助手本週的 AI 花費（請用一句話帶過）：",
+                  usage_summary(self.db, self.now(), 7, {a: self.settings.display(a) for a in self.assistants})]
         return "\n".join(lines)
 
     async def weekly_report(self) -> None:
@@ -317,7 +445,8 @@ class App:
         office = recent_events(work_ctx, 24 * 7)
         data = {
             "butler": self._butler_week_data(),
-            "finance": await self._finance_data(ledger_month=self.now().strftime("%Y-%m"), trades=True),
+            "finance": await self._finance_data(ledger_month=self.now().strftime("%Y-%m"), trades=True,
+                                                dividends=True),
             "work": ("\n".join(event_line(r, self.settings.tz) for r in office[-120:]) or "本週 AI office 沒有事件")
             if self.settings.office_enabled else "（沒有連接 AI office；請依記憶中的專案與進度撰寫）",
         }
@@ -382,7 +511,10 @@ class App:
              DailyJob("finance_us_pre", s.finance_us_pre, self.finance_us_pre, WEEKDAYS),
              DailyJob("weekly_report", s.weekly_report, self.weekly_report, frozenset({6})),
              DailyJob("finance_monthly", "09:00", self.finance_monthly, monthday=1),
-             DailyJob("work_evening", s.work_evening, self.work_evening)],
+             DailyJob("work_evening", s.work_evening, self.work_evening),
+             DailyJob("tech_tw", s.tech_tw, self.tech_signals_tw, WEEKDAYS),
+             DailyJob("tech_us", s.tech_us, self.tech_signals_us, frozenset(range(1, 6))),  # 台灣週二到週六清晨
+             DailyJob("dividend_remind", s.dividend_remind, self.dividend_remind)],
             self.remind, s.remind_before_minutes,
             [IntervalJob("finance_alerts", timedelta(minutes=s.alert_check_minutes), self.finance_alerts),
              IntervalJob("notion_sync", timedelta(minutes=s.notion_sync_minutes), self.notion_sync)])

@@ -71,6 +71,17 @@ CREATE TABLE IF NOT EXISTS alerts (
     created_at TEXT NOT NULL,
     triggered_at TEXT
 );
+CREATE TABLE IF NOT EXISTS trackers (
+    symbol TEXT PRIMARY KEY,
+    levels TEXT NOT NULL,
+    peak REAL,
+    peak_at TEXT,
+    trough REAL,
+    trough_at TEXT,
+    dd_hit TEXT NOT NULL DEFAULT '[]',
+    ru_hit TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_date TEXT NOT NULL,
@@ -110,8 +121,9 @@ class DB:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
+        from .usage import SCHEMA as USAGE_SCHEMA
         with self.lock:
-            self.conn.executescript(SCHEMA)
+            self.conn.executescript(SCHEMA + USAGE_SCHEMA)
             self.conn.commit()
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:

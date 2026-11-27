@@ -111,3 +111,48 @@ def test_finance_tool_schemas():
     for t in FINANCE_TOOLS:
         s = t.schema()["input_schema"]
         assert set(s["required"]) <= set(s["properties"])
+
+
+def run_prices(ctx, symbol, prices):
+    from assistants.tools.finance import check_trackers
+    out = []
+    for p in prices:
+        ctx.quotes.prices[symbol] = (p, None)
+        out.append(asyncio.run(check_trackers(ctx)))
+    return out
+
+
+def test_swing_tracking_drawdown_and_rebound(ctx):
+    from assistants.tools.finance import track_swing
+    ctx.quotes.prices["2330"] = (100.0, None)
+    assert "起始價 100.00" in asyncio.run(track_swing(ctx, ["2330"]))
+    res = run_prices(ctx, "2330", [110, 104, 104, 98, 93, 90])
+    # 110：從起始價反彈 10% → 通知（5%、10% 合併成一則）；104 回落 5.5%；再 104 不重複；
+    # 98 回落 10.9%；93 回落 15.5%；90 不再通知
+    assert len(res[0]) == 1 and "反彈 **10.0%**" in res[0][0]
+    assert "回落 **5.5%**" in res[1][0] and res[2] == []
+    assert "跨過 10%" in res[3][0] and "跨過 15%" in res[4][0] and res[5] == []
+    # 反彈從這段低點 90 起算
+    res = run_prices(ctx, "2330", [94, 94.6, 99.1])
+    assert res[0] == [] and "從低點 90.00" in res[1][0] and "跨過 5%" in res[1][0]
+    assert "跨過 10%" in res[2][0]
+    # 反彈後，回落改從這段高點 99.1 起算
+    res = run_prices(ctx, "2330", [94.0])
+    assert "從高點 99.10" in res[0][0]
+
+
+def test_swing_tracking_custom_levels_and_untrack(ctx):
+    from assistants.tools.finance import check_trackers, list_tracking, track_swing, untrack_swing
+    ctx.quotes.prices["NVDA"] = (100.0, None)
+    asyncio.run(track_swing(ctx, ["nvda"], [3]))
+    assert "跨過 3%" in run_prices(ctx, "NVDA", [96.5])[0][0]
+    assert "高點 100.00" in asyncio.run(list_tracking(ctx))
+    assert "1 檔" in untrack_swing(ctx, ["NVDA"])
+    assert asyncio.run(check_trackers(ctx)) == []
+
+
+def test_clear_alerts(ctx):
+    from assistants.tools.finance import clear_alerts
+    add_alert(ctx, "NVDA", "above", 200)
+    add_alert(ctx, "NVDA", "below", 50)
+    assert "2 筆" in clear_alerts(ctx)

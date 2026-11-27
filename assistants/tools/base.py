@@ -22,6 +22,7 @@ class ToolContext:
     quotes: Any = None  # QuoteService（財務工具用）
     office: Callable[[dict], Awaitable[tuple[bool, str]]] | None = None  # 送指令給 AI office 橋接程式
     actions: dict[str, Callable[[], Awaitable[Any]]] | None = None  # 可以手動觸發的定時工作
+    market: Any = None  # MarketData（日線、技術訊號、配息）
 
 
 @dataclass

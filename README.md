@@ -7,7 +7,7 @@
 | Assistant | Role | What it does |
 |---|---|---|
 | 🤵 **阿福** (Butler) | Schedule & daily life | Records events and to-dos in plain language, checks for conflicts, reminds you 30 min before each event, sends a 07:30 morning brief and a 21:30 preview of tomorrow |
-| 💰 **錢董** (Finance) | Money & markets | Live US + Taiwan stock quotes, portfolio with P&L in TWD, trade log, price alerts, expense tracking with monthly budgets, pre-market / post-close reports and a monthly spending report |
+| 💰 **錢董** (Finance) | Money & markets | Live US + Taiwan stock quotes, portfolio with P&L in TWD, trade log, price alerts, swing tracking (notify on N% drawdown from a high or rebound from a low), technical signals (52-week highs/lows, 60-day MA crosses, volume spikes), dividend calendar with ex-dividend reminders, cash-flow forecast, automatic news lookup on big moves, expense tracking with monthly budgets, pre-market / post-close reports (one-line summary on quiet days) and a monthly spending report |
 | 💼 **老王** (Work) | Projects | Turns your ideas into clear tasks and tracks progress. *Optional:* connects to *AI office* (the author's multi-agent coding system) on your PC to dispatch tasks and get live notifications |
 
 Names, the way the butler addresses you, and report times are all configurable. The assistants speak Traditional Chinese by default.
@@ -19,7 +19,7 @@ Names, the way the butler addresses you, and report times are all configurable. 
 - **Assistants collaborate** — each one can ask the others for help; the conversation is visible in a shared `#助手會議室` channel.
 - **Long-term memory** — they remember your preferences and goals.
 - **Optional Notion sync** — events, to-dos, expenses, holdings and weekly reports are mirrored to Notion databases every 15 minutes.
-- **Cheap to run** — Claude Haiku for everyday chat, Sonnet only for deep analysis; prompt caching; reminders are sent without calling the model. Typical cost: **~US$3–8/month** in API usage, hosted on a free-tier VM.
+- **Cheap to run** — Claude Haiku for everyday chat, Sonnet only for deep analysis; prompt caching; alerts, signals, reminders and quiet-day summaries are computed in code without calling the model; per-assistant API usage is logged so you can always ask "how much did this cost?". Typical cost: **~US$3–8/month** in API usage, hosted on a free-tier VM.
 - **Private by default** — the assistants only respond to one Discord user (you).
 
 ## How it works

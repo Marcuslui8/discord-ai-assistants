@@ -20,6 +20,11 @@ def forget(ctx: ToolContext, memory_id: int) -> str:
     return "已刪除" if cur.rowcount else "找不到這筆記憶"
 
 
+def api_usage(ctx: ToolContext, days: int = 7) -> str:
+    from ..usage import summary
+    return summary(ctx.db, ctx.now(), days, {a: ctx.settings.display(a) for a in AGENTS})
+
+
 def load_memories(ctx: ToolContext, limit: int = 60) -> list[dict]:
     return ctx.db.query(
         "SELECT id, agent, content FROM memories WHERE agent IN (?, 'shared') ORDER BY id DESC LIMIT ?",
@@ -54,6 +59,8 @@ def common_tools(agent: str, settings: Settings | None = None) -> list[Tool]:
 
 
 COMMON_TOOLS = [
+    Tool("api_usage", "查詢 Claude API 的用量與估計花費（每位助手、本月至今、整月預估）。",
+         {"days": {"type": "integer", "description": "最近幾天，預設 7"}}, [], api_usage),
     Tool(
         "remember",
         "把關於主人的長期資訊記下來（偏好、習慣、重要的人、目標等）。日常行程與待辦請用專門的工具，不要用這個。",
