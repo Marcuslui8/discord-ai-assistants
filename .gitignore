@@ -1,0 +1,9 @@
+.env
+data/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+office_bridge/bridge_config.json
+office_bridge/bridge_state.json
+office_bridge/*.log

@@ -1,0 +1,8 @@
+{
+  "discord_token": "老王的 Bot Token（和主機 .env 的 WORK_TOKEN 相同）",
+  "relay_channel_id": "office-relay 頻道的 ID",
+  "agentco": "C:\\path\\to\\ai-agent-office\\.venv\\Scripts\\agentco.exe",
+  "projects": [
+    {"name": "主專案", "path": "C:\\path\\to\\你的專案"}
+  ]
+}

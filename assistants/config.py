@@ -1,0 +1,73 @@
+"""從環境變數讀設定。"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo
+
+
+ROLES = {"butler": "管家", "finance": "財務", "work": "工作"}
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+@dataclass(frozen=True)
+class Settings:
+    anthropic_api_key: str = field(default_factory=lambda: _env("ANTHROPIC_API_KEY"))
+    tokens: dict = field(default_factory=lambda: {
+        "butler": _env("BUTLER_TOKEN"),
+        "finance": _env("FINANCE_TOKEN"),
+        "work": _env("WORK_TOKEN"),
+    })
+    owner_id: int = field(default_factory=lambda: int(_env("OWNER_ID", "0") or 0))
+    channels: dict = field(default_factory=lambda: {
+        "butler": _env("CHANNEL_BUTLER", "管家"),
+        "finance": _env("CHANNEL_FINANCE", "財務"),
+        "work": _env("CHANNEL_WORK", "工作"),
+        "council": _env("CHANNEL_COUNCIL", "助手會議室"),
+        "relay": _env("CHANNEL_RELAY", "office-relay"),
+    })
+    names: dict = field(default_factory=lambda: {
+        "butler": _env("BUTLER_NAME", "阿福"),
+        "finance": _env("FINANCE_NAME", "錢董"),
+        "work": _env("WORK_NAME", "老王"),
+    })
+    owner_title: str = field(default_factory=lambda: _env("OWNER_TITLE", "少爺"))
+    office_enabled: bool = field(default_factory=lambda: _env("OFFICE_ENABLED", "true").lower() in ("1", "true", "yes"))
+    model_default: str = field(default_factory=lambda: _env("MODEL_DEFAULT", "claude-haiku-5-5"))
+    model_deep: str = field(default_factory=lambda: _env("MODEL_DEEP", "claude-sonnet-5-5"))
+    timezone: str = field(default_factory=lambda: _env("TIMEZONE", "Asia/Taipei"))
+    butler_evening: str = field(default_factory=lambda: _env("BUTLER_EVENING", "21:30"))
+    butler_morning: str = field(default_factory=lambda: _env("BUTLER_MORNING", "07:30"))
+    finance_tw_pre: str = field(default_factory=lambda: _env("FINANCE_TW_PRE", "08:30"))
+    finance_tw_close: str = field(default_factory=lambda: _env("FINANCE_TW_CLOSE", "14:00"))
+    finance_us_pre: str = field(default_factory=lambda: _env("FINANCE_US_PRE", "21:00"))
+    work_evening: str = field(default_factory=lambda: _env("WORK_EVENING", "18:30"))
+    weekly_report: str = field(default_factory=lambda: _env("WEEKLY_REPORT", "20:00"))
+    notion_token: str = field(default_factory=lambda: _env("NOTION_TOKEN"))
+    notion_parent_page: str = field(default_factory=lambda: _env("NOTION_PARENT_PAGE"))
+    notion_sync_minutes: int = field(default_factory=lambda: int(_env("NOTION_SYNC_MINUTES", "15")))
+    alert_check_minutes: int = field(default_factory=lambda: int(_env("ALERT_CHECK_MINUTES", "5")))
+    remind_before_minutes: int = field(default_factory=lambda: int(_env("REMIND_BEFORE_MINUTES", "30")))
+    db_path: str = field(default_factory=lambda: _env("DB_PATH", "data/assistants.db"))
+
+    def display(self, agent: str) -> str:
+        """例如「管家阿福」。"""
+        return ROLES[agent] + self.names[agent]
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    def missing(self) -> list[str]:
+        out = []
+        if not self.anthropic_api_key:
+            out.append("ANTHROPIC_API_KEY")
+        for k, v in self.tokens.items():
+            if not v:
+                out.append(f"{k.upper()}_TOKEN")
+        if not self.owner_id:
+            out.append("OWNER_ID")
+        return out
