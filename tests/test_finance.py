@@ -57,8 +57,16 @@ def test_parse_yahoo():
 
 def test_parse_twse():
     data = {"msgArray": [{"c": "2330", "n": "台積電", "z": "-", "b": "1095.0000_1094.0000_", "y": "1080.0000"}]}
-    q = parse_twse(data, "2330")
-    assert q.price == 1095.0 and q.prev_close == 1080.0 and q.name == "台積電"
+    q = parse_twse(data, "2330")  # 還沒成交：用昨收，不用掛單價
+    assert q.price == 1080.0 and q.prev_close == 1080.0 and not q.live and q.name == "台積電"
+    assert "昨收" in q.line() and "%" not in q.line()
+    traded = {"msgArray": [{"c": "2330", "n": "台積電", "z": "1100", "b": "1099_", "y": "1080"}]}
+    noon = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
+    q = parse_twse(traded, "2330", noon)
+    assert q.price == 1100.0 and q.live and round(q.change_pct, 2) == 1.85
+    # 8:30 試撮時段：就算有 z 也不採用
+    q = parse_twse(traded, "2330", datetime(2026, 11, 30, 8, 30, tzinfo=TZ))
+    assert q.price == 1080.0 and not q.live
 
 
 def test_trades_update_average_cost(ctx):
@@ -75,7 +83,8 @@ def test_portfolio_totals_in_twd(ctx):
     set_holding(ctx, "2330", 1000, 1000)  # 市值 1,100,000，成本 1,000,000
     text = asyncio.run(portfolio_text(ctx))
     # 台幣：市值 1500*32 + 1,100,000 = 1,148,000；成本 32,000 + 1,000,000
-    assert "市值 1,148,000" in text and "未實現 +116,000" in text
+    # 台股扣預估賣出費用：手續費 1,568 + 證交稅 3,300 = 4,868 → 未實現 116,000 − 4,868
+    assert "市值 1,148,000" in text and "未實現 +111,132" in text
 
 
 def test_alerts_trigger_once(ctx):
@@ -156,3 +165,36 @@ def test_clear_alerts(ctx):
     add_alert(ctx, "NVDA", "above", 200)
     add_alert(ctx, "NVDA", "below", 50)
     assert "2 筆" in clear_alerts(ctx)
+
+
+def test_portfolio_tw_only_has_no_fx_line():
+    from assistants.tools.finance import portfolio_text
+    q = FakeQuotes({"0050": (92.4, 92.4)})
+    c = ToolContext("finance", DB(":memory:"), Settings(), lambda: NOW, None, q)
+    set_holding(c, "0050", 132, 91.47)
+    text = asyncio.run(portfolio_text(c))
+    assert "美元匯率" not in text and "今日 +0" in text
+
+
+def test_sell_cost_matches_broker_app():
+    """用券商 App 截圖（2026-11-30，不含息）驗證：未實現 = 市值 − 總成本 − 預估賣出費用，誤差 ±2 元。"""
+    from assistants.fees import sell_cost, tw_tax_rate
+    s = Settings()
+    assert tw_tax_rate("2330") == 0.003 and tw_tax_rate("0056") == 0.001 and tw_tax_rate("00679B") == 0
+    app = {  # 代號: (股數, 昨收, 總成本, App 總損益)
+        "0050": (132, 92.4, 12046, 123), "0056": (48, 46.97, 2043, 205), "00646": (57, 75.9, 4000, 317),
+        "00662": (189, 22.64, 4195, 72), "00757": (7, 128.3, 986, -89), "00878": (67, 29.26, 1705, 250),
+        "2330": (2, 2180, 4596, -254)}
+    for sym, (sh, px, cost, expected) in app.items():
+        value = sh * px
+        pnl = value - cost - sell_cost(sym, "TW", value, s)
+        assert abs(pnl - expected) <= 2, (sym, pnl, expected)
+    assert sell_cost("NVDA", "US", 10000, s) == 0
+
+
+def test_portfolio_deducts_sell_cost(ctx):
+    from assistants.tools.finance import portfolio_text
+    ctx.quotes.prices["2330"] = (2180.0, 2180.0)
+    set_holding(ctx, "2330", 2, 2298)
+    text = asyncio.run(portfolio_text(ctx))
+    assert "總成本 4,596" in text and "未實現 -255" in text and "預估賣出費用" in text

@@ -122,9 +122,11 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         from .usage import SCHEMA as USAGE_SCHEMA
-        with self.lock:
+        with self.lock, self.conn:
             self.conn.executescript(SCHEMA + USAGE_SCHEMA)
-            self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "source" for row in self.conn.execute("PRAGMA table_info(api_usage)")):
+                self.conn.execute("ALTER TABLE api_usage ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown'")
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self.lock:
@@ -144,11 +146,23 @@ class DB:
         )
 
     def recent_messages(self, agent: str, channel_id: int, limit: int = 20) -> list[dict]:
+        """最近的對話，視窗起點每 limit/2 則才往前跳一次（保留 limit/2+1 到 limit 則）。
+
+        起點固定，每一輪送出的歷史前綴才會相同，提示詞快取才命中；
+        若一律取最後 limit 則，起點每輪都會移動，歷史永遠無法快取。
+        視窗一定從 user 訊息開始。
+        """
+        step = max(limit // 2, 1)
+        total = self.query("SELECT COUNT(*) AS n FROM messages WHERE agent=? AND channel_id=?",
+                           (agent, channel_id))[0]["n"]
+        start = max(0, (total - step - 1) // step * step)
         rows = self.query(
-            "SELECT role, content FROM messages WHERE agent=? AND channel_id=? ORDER BY id DESC LIMIT ?",
-            (agent, channel_id, limit),
+            "SELECT role, content FROM messages WHERE agent=? AND channel_id=? ORDER BY id LIMIT -1 OFFSET ?",
+            (agent, channel_id, start),
         )
-        return list(reversed(rows))
+        while rows and rows[0]["role"] != "user":
+            rows.pop(0)
+        return rows
 
     # ---- 簡單鍵值 ----
     def get_kv(self, key: str) -> str | None:

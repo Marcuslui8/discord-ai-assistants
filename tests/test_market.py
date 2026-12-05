@@ -1,7 +1,13 @@
 import asyncio
+import json
+import sqlite3
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from assistants.app import App
 from assistants.config import Settings
@@ -74,6 +80,8 @@ class FakeMarket:
 
 
 class FakeQuotes:
+    market_time = int(datetime(2026, 12, 1, 5, tzinfo=TZ).timestamp())
+
     def __init__(self, prices):
         self.prices = prices
 
@@ -82,7 +90,7 @@ class FakeQuotes:
         for s in symbols:
             sym, m = normalize(s)
             p = self.prices.get(sym)
-            out[sym] = Quote(sym, m, p[0], p[1], "TWD" if m == "TW" else "USD", "", 1795000000) if p else None
+            out[sym] = Quote(sym, m, p[0], p[1], "TWD" if m == "TW" else "USD", "", self.market_time) if p else None
         return out
 
     async def usd_twd(self):
@@ -138,9 +146,11 @@ def make_app(prices):
     async def report(instruction, data, deep=False):
         reports.append(instruction)
 
-    async def do_research(ctx, q, max_searches=2):
+    async def do_research(ctx, q, *, news):
         research.append(q)
-        return "因為法說會。"
+        assert news
+        return {"status": "found", "summary": "因為法說會。",
+                "sources": [{"title": "法說會 [紀錄]", "url": "https://example.com/news (Q4)"}]}
 
     fin.post_home, fin.report, fin.brain.research = post_home, report, do_research
     return app, posts, reports, research
@@ -176,6 +186,197 @@ def test_news_check_once_per_day_and_limit():
     asyncio.run(app.news_check(ctx))
     asyncio.run(app.news_check(ctx))
     assert len(research) == 2 and len(posts) == 2 and posts[0].startswith("🔎")
+
+
+@pytest.mark.parametrize(("rate", "expected"), [
+    (32, ["NVDA", "2330", "AAPL", "0056", "AMD"]),
+    (None, ["2330", "0056", "AAPL", "NVDA", "AMD"]),
+])
+def test_news_prioritizes_portfolio_impact_then_change(rate, expected):
+    app, _, _, research = make_app({
+        "0056": (90, 100), "2330": (110, 100), "AAPL": (80, 100), "NVDA": (110, 100),
+        "AMD": (150, 100), "TSLA": (150, 100), "MSFT": (150, 100),
+    })
+    object.__setattr__(app.settings, "news_daily_limit", 5)
+    ctx = app.assistants["finance"].ctx(allow_ask=False)
+    for symbol, shares in {"0056": 1, "2330": 64, "AAPL": 1, "NVDA": 3, "MSFT": 100}.items():
+        set_holding(ctx, symbol, shares, 100)
+    for symbol in ("AMD", "TSLA"):
+        app.db.execute("INSERT INTO trackers(symbol, levels, created_at) VALUES(?, '[]', ?)",
+                       (symbol, NOW.isoformat()))
+    quote = asyncio.run(app.quotes.get(["MSFT"]))["MSFT"]
+    old_day = datetime.fromtimestamp(quote.market_time, TZ).date()
+    us_day = datetime.fromtimestamp(quote.market_time, ZoneInfo("America/New_York")).date()
+    assert old_day != us_day
+    app.db.set_kv(f"news:MSFT:{old_day}", "1")
+    app.quotes.usd_twd = AsyncMock(return_value=rate)
+    app._reserve_news = Mock(wraps=app._reserve_news)
+
+    asyncio.run(app.news_check(ctx))
+
+    assert [question.split()[0] for question in research] == expected
+    assert app.db.get_kv("news_count:2026-12-01") == "5"
+    assert app._reserve_news.call_count == 5
+    assert app.db.get_kv(f"news:MSFT:{us_day}") is None
+    app.quotes.usd_twd.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("offline"), None, {"status": "uncertain", "summary": " "}])
+def test_news_failure_consumes_quota_before_request(failure):
+    app, posts, _, _ = make_app({"2330": (110, 100), "0056": (110, 100)})
+    object.__setattr__(app.settings, "news_daily_limit", 1)
+    ctx = app.assistants["finance"].ctx(allow_ask=False)
+    set_holding(ctx, "2330", 10, 100)
+    quote = asyncio.run(app.quotes.get(["2330"]))["2330"]
+    day = datetime.fromtimestamp(quote.market_time, TZ).date()
+    key = f"news:2330:{day}"
+    calls = []
+
+    async def research(*args, **kwargs):
+        calls.append(args)
+        assert app.db.get_kv("news_count:2026-12-01") == "1"
+        assert json.loads(app.db.get_kv(key))["status"] == "failed"
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    fin = app.assistants["finance"]
+    fin.brain.research = research
+    asyncio.run(app.news_check(ctx))
+    object.__setattr__(app.settings, "news_daily_limit", 2)
+    asyncio.run(app.news_check(ctx))
+    assert len(calls) == 1 and posts == []
+    assert json.loads(app.db.get_kv(key)) == {
+        "status": "failed", "market": "TW", "quote_day": str(day), "checked_at": NOW.isoformat(),
+        "change_pct": 10, "summary": "", "sources": [],
+    }
+
+
+def test_finance_data_includes_news_stored_before_notification():
+    app, posts, reports, _ = make_app({"2330": (110, 100)})
+    fin = app.assistants["finance"]
+    ctx = fin.ctx(allow_ask=False)
+    set_holding(ctx, "2330", 10, 100)
+
+    async def post_home(text, **kwargs):
+        news = app.db.query("SELECT value FROM kv WHERE key GLOB 'news:2330:*'")
+        assert json.loads(news[0]["value"])["status"] == "found"
+        posts.append(text)
+
+    fin.post_home = post_home
+    app.db.set_kv("news:0056:2026-12-01", "1")
+    app.db.set_kv("news:00878:2026-12-01", "{")
+    app.db.set_kv("news:NVDA:2026-11-30", json.dumps({
+        "status": "found", "checked_at": "2026-11-30T14:00:00+08:00", "summary": "Prior news",
+    }))
+    asyncio.run(app.news_check(ctx))
+    link = r"[法說會 \[紀錄\]](https://example.com/news%20%28Q4%29)"
+    assert link in posts[0]
+    data = asyncio.run(app._finance_data())
+    assert "因為法說會。" in data and link in data and "Prior news" not in data
+    app.quotes.prices["2330"] = (100, 100)
+    asyncio.run(app.finance_tw_close())
+    assert reports == []
+
+
+@pytest.mark.parametrize(("stop_reason", "expected_status", "call_count"), [
+    ("exception", "failed", 1),
+    ("refusal", "failed", 1),
+    ("pause_turn", "failed", 4),
+    ("end_turn", "uncertain", 1),
+])
+def test_news_research_handles_incomplete_or_uncited_responses(stop_reason, expected_status, call_count):
+    app = App(Settings(db_path=":memory:", news_move_pct=5, news_daily_limit=1))
+    app.now = lambda: NOW
+    app.quotes = FakeQuotes({"2330": (110, 100)})
+    fin = app.assistants["finance"]
+    fin.post_home = AsyncMock()
+    ctx = fin.ctx(allow_ask=False)
+    set_holding(ctx, "2330", 10, 100)
+    block = SimpleNamespace(type="text", text="公司公布財報。", citations=None)
+    if stop_reason == "exception":
+        create = AsyncMock(side_effect=RuntimeError("offline"))
+    else:
+        create = AsyncMock(return_value=SimpleNamespace(
+            stop_reason=stop_reason, content=[block], usage=SimpleNamespace()))
+    fin.brain.client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    result = asyncio.run(fin.brain.research(ctx, "2330 2026-12-01 +10.0%", news=True))
+    expected_summary = block.text if expected_status == "uncertain" else ""
+    assert result == {"status": expected_status, "summary": expected_summary, "sources": []}
+    assert create.await_count == call_count
+
+    if expected_status == "uncertain":
+        asyncio.run(app.news_check(ctx))
+        fin.post_home.assert_awaited_once()
+        post = fin.post_home.await_args.args[0]
+        assert block.text in post and "來源：" not in post
+
+
+def test_usage_migrates_old_schema_and_preserves_rows(tmp_path):
+    path = str(tmp_path / "old.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE api_usage (id INTEGER PRIMARY KEY, ts TEXT, agent TEXT, model TEXT, "
+                     "input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER, "
+                     "searches INTEGER DEFAULT 0, cost REAL)")
+        conn.execute("INSERT INTO api_usage VALUES (1, ?, 'finance', 'deep', 1, 2, 3, 4, 0, 0.5)",
+                     (NOW.isoformat(),))
+    conn.close()
+    db = DB(path)
+    record(db, NOW, "finance", "deep", SimpleNamespace())
+    db.conn.close()
+    reopened = DB(path)
+    assert reopened.query("SELECT source, cost FROM api_usage ORDER BY id") == [
+        {"source": "unknown", "cost": 0.5}, {"source": "general", "cost": 0.0},
+    ]
+    reopened.conn.close()
+
+
+@pytest.mark.parametrize(("model", "searches", "expected_model"), [
+    ("news-model", "2", "news-model"), ("", "1", "deep-model"),
+])
+def test_news_request_and_usage_sources(monkeypatch, model, searches, expected_model):
+    monkeypatch.setenv("MODEL_NEWS", model)
+    monkeypatch.setenv("MODEL_DEEP", "deep-model")
+    if searches == "2":
+        monkeypatch.setenv("NEWS_MAX_SEARCHES", searches)
+    else:
+        monkeypatch.delenv("NEWS_MAX_SEARCHES", raising=False)
+    app = App(Settings(db_path=":memory:"))
+    app.now = lambda: NOW
+    fin = app.assistants["finance"]
+    fin.post_home = AsyncMock()
+    ctx = fin.ctx(allow_ask=False)
+    sources = [SimpleNamespace(title=f"Source {i}", url=f"https://example.com/{i}") for i in range(3)]
+    block = SimpleNamespace(type="text", text="公司公布財報。", citations=[sources[0], *sources])
+    paused = SimpleNamespace(stop_reason="pause_turn", usage=SimpleNamespace(), content=[])
+    answer = SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+                             content=[block])
+    questions = []
+
+    async def create(**kwargs):
+        questions.append({**kwargs, "messages": list(kwargs["messages"])})
+        return paused if len(questions) <= 3 else answer
+
+    fin.brain.client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    question = "NVDA 2026-12-01 +10.0%"
+    result = asyncio.run(fin.brain.research(ctx, question, news=True))
+    assert result == {"status": "found", "summary": block.text,
+                      "sources": [{"title": s.title, "url": s.url} for s in sources[:2]]}
+    assert [len(request["messages"]) for request in questions] == [1, 2, 3, 4]
+    for request in questions:
+        assert request["model"] == expected_model
+        assert request["tools"][0]["max_uses"] == int(searches)
+        assert "cache_control" not in request
+        assert len(request["system"].splitlines()) == 5
+        assert question not in request["system"] and request["messages"][0]["content"] == question
+
+    asyncio.run(fin.report("Write a report", "Data"))
+    msg = SimpleNamespace(content="Hello", channel=SimpleNamespace(id=1, typing=nullcontext), reply=AsyncMock())
+    fin.should_reply = lambda message: True
+    asyncio.run(fin.on_message(msg))
+    assert [row["source"] for row in app.db.query("SELECT source FROM api_usage ORDER BY id")] == [
+        "news", "news", "news", "news", "report", "chat",
+    ]
 
 
 def test_dividend_remind_day_before():

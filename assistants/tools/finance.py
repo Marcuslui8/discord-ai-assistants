@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta
 
+from ..fees import sell_cost
 from ..quotes import normalize
 from .base import Tool, ToolContext
 
@@ -74,8 +75,8 @@ async def portfolio_text(ctx: ToolContext) -> str:
     if not rows:
         return "目前沒有持倉紀錄"
     quotes = await ctx.quotes.get([r["symbol"] for r in rows])
-    fx = await ctx.quotes.usd_twd()
-    lines, total_val, total_cost, total_day = [], 0.0, 0.0, 0.0
+    fx = await ctx.quotes.usd_twd() if any(r["currency"] == "USD" for r in rows) else None
+    lines, total_val, total_cost, total_day, total_fees = [], 0.0, 0.0, 0.0, 0.0
     for r in rows:
         q = quotes.get(r["symbol"])
         rate = 1.0 if r["currency"] == "TWD" else (fx or 0)
@@ -84,19 +85,27 @@ async def portfolio_text(ctx: ToolContext) -> str:
             lines.append(f"{r['symbol']} {r['shares']:g} 股，均價 {r['avg_cost']:,.2f}（查不到報價）")
             continue
         val = r["shares"] * q.price
-        pnl = val - cost
+        fees = sell_cost(r["symbol"], r["market"], val, ctx.settings)
+        pnl = val - cost - fees
         pct = pnl / cost * 100 if cost else 0
         day = (q.price - q.prev_close) * r["shares"] if q.prev_close else 0
-        lines.append(f"{q.line()}｜{r['shares']:g} 股，均價 {r['avg_cost']:,.2f}，"
-                     f"市值 {val:,.0f}，未實現 {pnl:+,.0f}（{pct:+.1f}%），今日 {day:+,.0f} {r['currency']}")
+        lines.append(f"{q.line()}｜{r['shares']:g} 股，均價 {r['avg_cost']:,.4g}，總成本 {cost:,.0f}，"
+                     f"市值 {val:,.0f}，未實現 {pnl:+,.0f}（{pct:+.2f}%），今日 {day:+,.0f} {r['currency']}")
         if rate:
             total_val += val * rate
             total_cost += cost * rate
+            total_fees += fees * rate
             total_day += day * rate
     if total_cost:
-        lines.append(f"\n合計（台幣）：市值 {total_val:,.0f}，未實現 {total_val - total_cost:+,.0f}"
-                     f"（{(total_val - total_cost) / total_cost * 100:+.1f}%），今日 {total_day:+,.0f}")
-    lines.append(f"美元匯率：{fx:.2f}" if fx else "美元匯率：查不到（美股未換算成台幣）")
+        net = total_val - total_cost - total_fees
+        lines.append(f"\n合計（台幣）：市值 {total_val:,.0f}，總成本 {total_cost:,.0f}，未實現 {net:+,.0f}"
+                     f"（{net / total_cost * 100:+.2f}%），今日 {total_day:+,.0f}")
+    if total_fees:
+        lines.append(f"註：台股未實現損益已扣除預估賣出費用（手續費＋證交稅）共約 {total_fees:,.0f} 元，和券商 App 的算法相同")
+    if any(r["currency"] == "USD" for r in rows):
+        lines.append(f"美元匯率：{fx:.2f}" if fx else "美元匯率：查不到（美股未換算成台幣）")
+    if any(q and not q.live for q in quotes.values()):
+        lines.append("註：標示「昨收」的股票今天尚未開盤或尚無成交，今日損益以 0 計")
     return "\n".join(lines)
 
 
@@ -451,8 +460,10 @@ FINANCE_TOOLS = [
          {"symbols": {"type": "array", "items": {"type": "string"}, "description": "代號列表"}},
          ["symbols"], get_quotes),
     Tool("portfolio", "列出持倉、市值、未實現損益、今日損益與台幣合計。", {}, [], portfolio),
-    Tool("set_holding", "直接設定某檔股票的持倉（主人告訴你目前持有多少、均價多少時用）。shares=0 代表移除。",
-         {"symbol": _SYM, "shares": {"type": "number"}, "avg_cost": {"type": "number", "description": "平均成本（每股）"}},
+    Tool("set_holding", "直接設定某檔股票的持倉（主人告訴你目前持有多少、均價多少時用）。shares=0 代表移除。"
+         "均價要用含買進手續費的成本（總成本 ÷ 股數）；主人給的均價請原封不動照用，不要四捨五入或自己重算。",
+         {"symbol": _SYM, "shares": {"type": "number"},
+          "avg_cost": {"type": "number", "description": "每股平均成本，含買進手續費，保留主人給的所有小數位"}},
          ["symbol", "shares", "avg_cost"], set_holding),
     Tool("record_trade", "記錄一筆買進或賣出，自動更新持倉與均價，賣出時計算已實現損益。",
          {"symbol": _SYM, "side": {"type": "string", "enum": ["buy", "sell"]},

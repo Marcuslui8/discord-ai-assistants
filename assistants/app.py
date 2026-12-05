@@ -4,13 +4,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, time, timedelta
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import anthropic
 import discord
 
-from .brain import Brain
+from .brain import Brain, ThinkFailed
 from .config import Settings
 from .db import DB
 from .market import MarketData, technical_signals
@@ -27,12 +30,45 @@ from .usage import summary as usage_summary
 
 log = logging.getLogger(__name__)
 
+
+def news_source_links(sources: list[dict]) -> str:
+    links = []
+    for source in sources:
+        title = re.sub(r"([\\\[\]])", r"\\\1", source["title"])
+        url = quote(source["url"], safe=":/?#[]@!$&'*+,;=%")
+        links.append(f"[{title}]({url})")
+    return "、".join(links)
+
+
 def agent_tools(agent: str, settings: Settings) -> list:
     extra = {"butler": BUTLER_TOOLS, "finance": FINANCE_TOOLS,
              "work": WORK_TOOLS if settings.office_enabled else []}[agent]
     return common_tools(agent, settings) + extra
 HISTORY_LIMIT = {"butler": 20, "finance": 10, "work": 20}  # 財務每次都即時查資料，不需要長歷史
 WEEKDAYS = frozenset(range(5))  # 週一到週五
+RELAY_LIMIT = 2000  # Discord 單則訊息上限；中繼訊息是 JSON，不能截斷
+
+
+ATTACHMENT_REPLY = "（目前還讀不了檔案或圖片，請用文字告訴我。）"
+
+
+def strip_mentions(text: str, bot_id: int | None) -> str:
+    """去掉對這個 Bot 的提及；Discord 有 <@ID> 與 <@!ID>（暱稱）兩種寫法。"""
+    if bot_id is not None:
+        text = re.sub(rf"<@!?{bot_id}>", "", text)
+    return text.strip()
+
+
+def failure_reply(e: Exception) -> str:
+    """think() 失敗時給主人的簡短說明；若已有動作執行過，提醒不要重送。"""
+    cause = e.cause if isinstance(e, ThinkFailed) else e
+    if isinstance(cause, anthropic.APIError):
+        text = f"（暫時無法思考：{type(cause).__name__}，請稍後再試）"
+    else:
+        text = f"（處理時出了問題：{type(cause).__name__}，請稍後再試）"
+    if isinstance(e, ThinkFailed):
+        text += e.done_text
+    return text
 
 
 def chunks(text: str, size: int = 1900) -> list[str]:
@@ -130,18 +166,18 @@ class Assistant:
             return
         if not self.should_reply(msg):
             return
-        text = msg.content
-        if self.client.user:
-            text = text.replace(f"<@{self.client.user.id}>", "").strip()
+        text = strip_mentions(msg.content, self.client.user.id if self.client.user else None)
         if not text:
+            if msg.attachments:
+                await msg.reply(ATTACHMENT_REPLY)
             return
         async with self.lock, msg.channel.typing():
             history = self.app.db.recent_messages(self.agent, msg.channel.id, HISTORY_LIMIT[self.agent])
             try:
-                reply = await self.brain.think(self.ctx(), history, text)
-            except anthropic.APIError as e:
-                log.exception("Claude API 錯誤")
-                await msg.reply(f"（暫時無法思考：{type(e).__name__}，請稍後再試）")
+                reply = await self.brain.think(self.ctx(), history, text, source="chat")
+            except Exception as e:  # 任何錯誤都要回覆主人，不能默默沒反應
+                log.exception("%s 回覆失敗", self.agent)
+                await msg.reply(failure_reply(e))
                 return
             now = self.app.now()
             self.app.db.add_message(self.agent, msg.channel.id, "user", text, now)
@@ -161,10 +197,10 @@ class Assistant:
 
     async def report(self, instruction: str, data: str, deep: bool = False) -> None:
         """請助手依資料寫一份匯報並發到自己的頻道。deep=True 時用較強的模型。"""
-        history = self.app.db.recent_messages(self.agent, self.home.id, 6) if self.home else []
-        text = await self.brain.think(self.ctx(allow_ask=False), history,
+        # 定時匯報不帶聊天紀錄：資料都在 [資料] 裡，帶歷史只會多花 token、又破壞快取前綴
+        text = await self.brain.think(self.ctx(allow_ask=False), [],
                                       f"{instruction}\n\n[資料]\n{data}", allow_tools=False, deep=deep,
-                                      effort="medium" if deep else "low")
+                                      effort="medium" if deep else "low", source="report")
         await self.post_home(text)
 
 
@@ -176,7 +212,8 @@ class App:
         self.quotes = QuoteService()
         self.market = MarketData(self.quotes, settings.tz)
         self.pending: dict[str, asyncio.Future] = {}
-        self.notion = NotionSync(self.db, settings.notion_token, settings.notion_parent_page, self.quotes, self.now)
+        self.notion = NotionSync(self.db, settings.notion_token, settings.notion_parent_page, self.quotes, self.now,
+                                 settings)
         self.actions = {"weekly_report": self.weekly_report, "notion_sync": self.notion_sync_now,
                         "butler_morning": self.butler_morning, "butler_evening": self.butler_evening}
         self.assistants = {a: Assistant(self, a) for a in ("butler", "finance", "work")}
@@ -202,14 +239,18 @@ class App:
         if relay is None:
             return False, "找不到中繼頻道"
         cmd = {**cmd, "id": uuid.uuid4().hex[:12]}
+        text = "CMD " + json.dumps(cmd, ensure_ascii=False)
+        if len(text) > RELAY_LIMIT:  # 截斷會變成無效 JSON，橋接程式解析不了，只會等到逾時
+            return False, f"指令太長（{len(text)} 字，上限 {RELAY_LIMIT}），請精簡任務內容後再送"
         fut = asyncio.get_running_loop().create_future()
         self.pending[cmd["id"]] = fut
-        await relay.send("CMD " + json.dumps(cmd, ensure_ascii=False)[:1990])
         try:
+            await relay.send(text)
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
-            self.pending.pop(cmd["id"], None)
             return False, "辦公室沒有回應（電腦可能剛睡眠或橋接程式停了）"
+        finally:
+            self.pending.pop(cmd["id"], None)
 
     async def work_evening(self) -> None:
         ctx = self.assistants["work"].ctx(allow_ask=False)
@@ -259,6 +300,23 @@ class App:
         signals = self.db.get_kv(self._today_key("signals"))
         if signals:
             parts += ["", "今日技術訊號：", signals]
+        today = self.now().date()
+        news = self.db.query("SELECT key, value FROM kv WHERE key GLOB 'news:*' ORDER BY key")
+        headlines = []
+        for row in news:
+            try:
+                result = json.loads(row["value"])
+                if not isinstance(result, dict) or datetime.fromisoformat(result["checked_at"]).date() != today:
+                    continue
+            except (ValueError, TypeError, KeyError):
+                continue
+            if result.get("status") in {"found", "uncertain"} and result.get("summary"):
+                symbol = row["key"].split(":")[1]
+                summary = " ".join(result["summary"].split())
+                links = news_source_links(result["sources"])
+                headlines.append(f"- {symbol}（{result['quote_day']}）{summary}" + (f" 來源：{links}" if links else ""))
+        if headlines:
+            parts += ["", "今日查詢新聞：", *headlines]
         if dividends:
             try:
                 parts += ["", "配息：", await dividend_calendar(ctx, 30)]
@@ -297,7 +355,8 @@ class App:
     async def finance_tw_pre(self) -> None:
         if self._has_holdings():
             await self._finance_report(None, "晨間快報",
-                                       "現在是早上，台股即將開盤。請寫晨間財經快報：昨夜美股持股表現、今天台股持股要注意什麼、"
+                                       "現在是早上，台股還沒開盤（9:00 開盤），資料裡標示「昨收」的價格是上個交易日的收盤價，"
+                                       "不要把它說成今天的漲跌。請寫晨間財經快報：昨夜美股持股表現、今天台股持股要注意什麼、"
                                        "接近警報價位或除息的股票。精簡有重點。")
 
     async def finance_tw_close(self) -> None:
@@ -366,30 +425,77 @@ class App:
 
     async def news_check(self, ctx) -> None:
         """持股或追蹤中的股票大漲大跌時，上網找原因（每檔每個交易日一次，每天最多 N 次）。"""
+        now = self.now()
+        count_key = f"news_count:{now.date().isoformat()}"
+        limit = self.settings.news_daily_limit
+        if int(self.db.get_kv(count_key) or 0) >= limit:
+            return
         syms = self._watchlist()
         if not syms:
             return
         quotes = await self.quotes.get(syms)
-        count_key = self._today_key("news_count")
+        holdings = {r["symbol"]: r["shares"] for r in self.db.query("SELECT symbol, shares FROM holdings")}
+        candidates = []
         for sym, q in quotes.items():
-            if not q or q.change_pct is None or abs(q.change_pct) < self.settings.news_move_pct:
+            change = q.change_pct if q else None
+            if change is None or abs(change) < self.settings.news_move_pct:
                 continue
-            day = (datetime.fromtimestamp(q.market_time, self.settings.tz).date() if q.market_time
-                   else self.now().date())
-            key = f"news:{sym}:{day.isoformat()}"
-            used = int(self.db.get_kv(count_key) or 0)
-            if self.db.get_kv(key) or used >= self.settings.news_daily_limit:
+            tz = ZoneInfo("America/New_York" if q.market == "US" else "Asia/Taipei")
+            quote_time = datetime.fromtimestamp(q.market_time, tz) if q.market_time else now.astimezone(tz)
+            day = quote_time.date().isoformat()
+            key = f"news:{sym}:{day}"
+            legacy_key = f"news:{sym}:{quote_time.astimezone(self.settings.tz).date().isoformat()}"
+            if self.db.get_kv(key) or (legacy_key != key and self.db.get_kv(legacy_key) == "1"):
                 continue
-            self.db.set_kv(key, "1")
-            self.db.set_kv(count_key, str(used + 1))
-            word = "大漲" if q.change_pct > 0 else "大跌"
-            fin = self.assistants["finance"]
-            answer = await fin.brain.research(
-                fin.ctx(allow_ask=False),
-                f"{sym} {q.name} 最近一個交易日{word} {q.change_pct:+.1f}%（現價 {q.price:,.2f} {q.currency}）。"
-                "請上網搜尋最可能的原因，用 3 句以內的繁體中文說明，並附上消息來源名稱。找不到明確原因就直說不確定，不要猜。")
-            if answer:
-                await fin.post_home(f"🔎 {sym} {word} {q.change_pct:+.1f}%，可能原因：\n{answer}")
+            candidates.append((sym, q, change, day, key))
+
+        usd = await self.quotes.usd_twd() if any(holdings.get(sym) and q.currency == "USD"
+                                                 for sym, q, *_ in candidates) else None
+        rates = {"TWD": 1, "USD": usd}
+
+        def rank(candidate):
+            sym, q, change, *_ = candidate
+            shares, rate = holdings.get(sym), rates.get(q.currency)
+            if shares and rate:
+                return 0, -abs(shares * (q.price - q.prev_close)) * rate, sym
+            return (1 if shares else 2), -abs(change), sym
+
+        fin = self.assistants["finance"]
+        for sym, q, change, day, key in sorted(candidates, key=rank):
+            if int(self.db.get_kv(count_key) or 0) >= limit:
+                break
+            record = {"status": "failed", "market": q.market, "quote_day": day,
+                      "checked_at": now.isoformat(), "change_pct": change, "summary": "", "sources": []}
+            if not self._reserve_news(key, count_key, limit, record):
+                continue
+            word = "大漲" if change > 0 else "大跌"
+            try:
+                result = await fin.brain.research(
+                    ctx, f"{sym} {q.name}，{day}（{q.market}）{word} {change:+.1f}%。", news=True)
+                if result and result["summary"].strip():
+                    record.update(result)
+            except Exception:
+                log.exception("News research failed for %s", sym)
+            self.db.set_kv(key, json.dumps(record, ensure_ascii=False))
+            if record["summary"]:
+                links = news_source_links(record["sources"])
+                await fin.post_home(f"🔎 {sym} {word} {change:+.1f}%\n{record['summary']}"
+                                    + (f"\n來源：{links}" if links else ""))
+
+    def _reserve_news(self, key: str, count_key: str, limit: int, record: dict) -> bool:
+        with self.db.lock, self.db.conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM kv WHERE key=?", (count_key,)).fetchone()
+            used = int(row["value"]) if row else 0
+            if used >= limit:
+                return False
+            inserted = conn.execute("INSERT INTO kv(key, value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                                    (key, json.dumps(record, ensure_ascii=False)))
+            if not inserted.rowcount:
+                return False
+            conn.execute("INSERT INTO kv(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (count_key, str(used + 1)))
+            return True
 
     async def finance_monthly(self) -> None:
         last = (self.now().date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
@@ -398,13 +504,35 @@ class App:
             f"今天是月初，請寫 {last} 的月度收支報告：收支結餘、各類別花費與預算對照、異常或超支的類別、下個月的改善建議。",
             ledger_summary(ctx, last), deep=True)
 
+    def _restore_alert_state(self, active: list[int], trackers: list[dict]) -> None:
+        if active:
+            marks = ",".join("?" * len(active))
+            self.db.execute(f"UPDATE alerts SET active=1, triggered_at=NULL WHERE active=0 AND id IN ({marks})",
+                            tuple(active))
+        for t in trackers:
+            self.db.execute("UPDATE trackers SET peak=?, peak_at=?, trough=?, trough_at=?, dd_hit=?, ru_hit=? "
+                            "WHERE symbol=?", (t["peak"], t["peak_at"], t["trough"], t["trough_at"],
+                                               t["dd_hit"], t["ru_hit"], t["symbol"]))
+
     async def finance_alerts(self) -> None:
         """固定價位警報＋波段追蹤（純程式）；大漲大跌時才上網找原因。"""
-        ctx = self.assistants["finance"].ctx(allow_ask=False)
-        msgs = await check_alerts(ctx) + await check_trackers(ctx)
+        fin = self.assistants["finance"]
+        if fin.home is None:  # 發不出去就先別檢查：檢查會停用已觸發的警報，通知就永遠漏掉了
+            log.warning("finance 找不到頻道，略過警報檢查")
+            return
+        ctx = fin.ctx(allow_ask=False)
+        # 檢查會改狀態（停用警報、記下波段命中），通知沒送到就要還原，下一輪才會重新觸發
+        active = [r["id"] for r in self.db.query("SELECT id FROM alerts WHERE active=1")]
+        trackers = self.db.query("SELECT * FROM trackers")
+        try:
+            msgs = await check_alerts(ctx) + await check_trackers(ctx)
+            if msgs:
+                await fin.post_home("\n".join(msgs))
+        except Exception:
+            self._restore_alert_state(active, trackers)
+            raise
         if msgs:
             self.db.set_kv(self._today_key("triggered"), "1")
-            await self.assistants["finance"].post_home("\n".join(msgs))
         if self.settings.news_daily_limit > 0:
             try:
                 await self.news_check(ctx)
@@ -459,7 +587,7 @@ class App:
         async def section(agent: str) -> str:
             a = self.assistants[agent]
             return await a.brain.think(a.ctx(allow_ask=False), [], f"{asks[agent]}\n\n[資料]\n{data[agent]}",
-                                       allow_tools=False, effort="low")
+                                       allow_tools=False, effort="low", source="report")
 
         sections = dict(zip(asks, await asyncio.gather(*(section(a) for a in asks))))
         host = self.assistants["butler"]
@@ -470,7 +598,7 @@ class App:
             "再列出 2–4 條「跨領域」的具體建議（例如工作截止日與行程的衝突、支出與財務目標的關係、作息與工作量），"
             "最後一句鼓勵。200 字內。\n\n"
             + "\n\n".join(f"[{self.settings.display(a)}]\n{t}" for a, t in sections.items()),
-            allow_tools=False, deep=True, effort="medium")
+            allow_tools=False, deep=True, effort="medium", source="report")
 
         week_start = (self.now().date() - timedelta(days=6)).isoformat()
         title_text = f"週報 {week_start} ～ {self.now().date().isoformat()}"

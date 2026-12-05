@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import assistants.quotes as quotes_mod
@@ -37,9 +38,10 @@ class FakeSession:
         return FakeResp(*self.handler(url))
 
 
-def service(handler):
+def service(handler, now=None):
     log = []
-    qs = QuoteService(session_factory=lambda: FakeSession(handler, log))
+    clock = (lambda: now) if now else (lambda: datetime(2026, 11, 30, 10, 0, tzinfo=TZ))
+    qs = QuoteService(session_factory=lambda: FakeSession(handler, log), clock=clock)
     return qs, log
 
 
@@ -93,3 +95,17 @@ def test_history_uses_known_suffix_and_retries_later(monkeypatch):
     before = len(log)
     asyncio.run(md.history(["0056"]))
     assert len(log) == before  # 1 小時內不重試
+
+
+def test_pre_open_yahoo_fallback_has_no_change(monkeypatch):
+    monkeypatch.setattr(quotes_mod, "YAHOO_GAP_SECONDS", 0)
+
+    def handler(url):
+        if "mis.twse" in url:
+            return 200, {"msgArray": []}
+        return 200, {"chart": {"result": [{"meta": {"currency": "TWD", "regularMarketPrice": 2180.0,
+                                                    "previousClose": 2100.0}}]}}
+
+    qs, _ = service(handler, datetime(2026, 11, 30, 8, 30, tzinfo=TZ))
+    q = asyncio.run(qs.get(["2330"]))["2330"]
+    assert q.price == 2180.0 and q.prev_close == 2180.0 and not q.live

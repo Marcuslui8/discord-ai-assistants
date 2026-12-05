@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS api_usage (
     cache_read INTEGER NOT NULL,
     cache_write INTEGER NOT NULL,
     searches INTEGER NOT NULL DEFAULT 0,
-    cost REAL NOT NULL
+    cost REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'unknown'
 );
 CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage(ts);
 """
@@ -38,7 +39,7 @@ def cost_of(model: str, inp: int, out: int, cread: int, cwrite: int, searches: i
     return (inp * pi + out * po + cread * pr + cwrite * pw) / 1_000_000 + searches * WEB_SEARCH_PER_REQUEST
 
 
-def record(db: DB, now: datetime, agent: str, model: str, usage) -> float:
+def record(db: DB, now: datetime, agent: str, model: str, usage, *, source: str = "general") -> float:
     inp = getattr(usage, "input_tokens", 0) or 0
     out = getattr(usage, "output_tokens", 0) or 0
     cread = getattr(usage, "cache_read_input_tokens", 0) or 0
@@ -46,8 +47,9 @@ def record(db: DB, now: datetime, agent: str, model: str, usage) -> float:
     stu = getattr(usage, "server_tool_use", None)
     searches = (getattr(stu, "web_search_requests", 0) or 0) if stu else 0
     c = cost_of(model, inp, out, cread, cwrite, searches)
-    db.execute("INSERT INTO api_usage(ts, agent, model, input, output, cache_read, cache_write, searches, cost) "
-               "VALUES (?,?,?,?,?,?,?,?,?)", (now.isoformat(), agent, model, inp, out, cread, cwrite, searches, c))
+    db.execute("INSERT INTO api_usage(ts, agent, model, input, output, cache_read, cache_write, searches, cost, source) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (now.isoformat(), agent, model, inp, out, cread, cwrite, searches, c, source))
     return c
 
 

@@ -16,6 +16,7 @@ from typing import Any
 import aiohttp
 
 from .db import DB
+from .fees import sell_cost
 
 log = logging.getLogger(__name__)
 
@@ -99,14 +100,15 @@ def ledger_props(r: dict) -> dict:
             "編號": number(r["id"])}
 
 
-def holding_props(r: dict, quote, now: datetime) -> dict:
+def holding_props(r: dict, quote, now: datetime, settings=None) -> dict:
     p = {"代號": title(r["symbol"]), "市場": select(r["market"]), "股數": number(r["shares"]),
          "均價": number(r["avg_cost"]), "幣別": select(r["currency"])}
     if quote is not None:
         value = r["shares"] * quote.price
         cost = r["shares"] * r["avg_cost"]
+        pnl = value - cost - (sell_cost(r["symbol"], r["market"], value, settings) if settings else 0)
         p.update({"名稱": text(quote.name), "現價": number(quote.price), "市值": number(value),
-                  "未實現損益": number(value - cost), "報酬率": number((value - cost) / cost if cost else None),
+                  "未實現損益": number(pnl), "報酬率": number(pnl / cost if cost else None),
                   "更新時間": date(now.isoformat(timespec="minutes"))})
     return p
 
@@ -179,8 +181,8 @@ class Notion:
 
 
 class NotionSync:
-    def __init__(self, db: DB, token: str, parent_page: str, quotes=None, now=None):
-        self.db, self.quotes, self.now = db, quotes, now or datetime.now
+    def __init__(self, db: DB, token: str, parent_page: str, quotes=None, now=None, settings=None):
+        self.db, self.quotes, self.now, self.settings = db, quotes, now or datetime.now, settings
         self.client = Notion(token)
         self.parent = page_id_from(parent_page)
         self.lock = asyncio.Lock()
@@ -284,7 +286,7 @@ class NotionSync:
                 ("events", [(r["id"], event_props(r)) for r in events], all_events),
                 ("todos", [(r["id"], todo_props(r)) for r in todos], all_todos),
                 ("ledger", [(r["id"], ledger_props(r)) for r in ledger], all_ledger),
-                ("holdings", [(h["symbol"], holding_props(h, quotes.get(h["symbol"]), now)) for h in holdings], None),
+                ("holdings", [(h["symbol"], holding_props(h, quotes.get(h["symbol"]), now, self.settings)) for h in holdings], None),
             ]
             for kind, rows, existing in jobs:
                 try:

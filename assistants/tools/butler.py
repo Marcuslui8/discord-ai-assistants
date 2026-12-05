@@ -88,6 +88,8 @@ def update_event(ctx: ToolContext, event_id: int, title: str = "", start: str = 
         row["location"] = location
     if note:
         row["note"] = note
+    if row["end_at"] and datetime.fromisoformat(row["end_at"]) <= datetime.fromisoformat(row["start_at"]):
+        return "結束時間必須晚於開始時間（只改開始時間時，請一併給新的結束時間）"
     ctx.db.execute(
         "UPDATE events SET title=?, start_at=?, end_at=?, location=?, note=?, reminded=? WHERE id=?",
         (row["title"], row["start_at"], row["end_at"], row["location"], row["note"], row["reminded"], event_id),

@@ -34,6 +34,27 @@ OUTPUT_LIMIT = 1500
 HEARTBEAT_SECONDS = 120
 POLL_SECONDS = 3
 CAPTURE_ACTIONS = {"task_list", "task_show", "task_cancel", "usage"}
+MESSAGE_LIMIT = 2000  # Discord 單則訊息上限
+
+
+def fit_message(kind: str, obj: dict, field: str, limit: int = MESSAGE_LIMIT) -> str:
+    """序列化成「kind JSON」並縮短 obj[field] 直到放得下；不能直接截斷訊息，否則 JSON 會壞掉。"""
+    obj = dict(obj)
+    text = str(obj.get(field) or "")
+    while True:
+        msg = f"{kind} " + json.dumps(obj, ensure_ascii=False)
+        if len(msg) <= limit:
+            return msg
+        if not text:
+            if obj.get("data"):  # 保底：其他欄位本身就太長時，丟掉附加資料
+                obj["data"] = {}
+                continue
+            log.warning("%s 訊息仍超過 %s 字，略過不送", kind, limit)
+            return f"{kind} " + json.dumps({"id": obj.get("id"), "ok": False, "output": "回報過長"}
+                                           if kind == "ACK" else {"kind": "oversized"}, ensure_ascii=False)
+        # 跳脫字元（\n、\"）會讓 JSON 比原文長，所以多砍一點再重試
+        text = text[:max(len(text) - (len(msg) - limit) - 20, 0)]
+        obj[field] = text + "…（已截斷）"
 DETACHED_ACTIONS = {"task_new", "task_approve", "task_resume"}
 DETACH_GRACE_SECONDS = 8
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -289,7 +310,7 @@ def main() -> None:
                 events, new_off = read_new_events(path, state["offsets"].get(p["name"], 0))
                 for rec in events:
                     if rec.get("kind") in FORWARD_KINDS:
-                        dc.send("EVT " + json.dumps(compact_event(rec, p["name"]), ensure_ascii=False))
+                        dc.send(fit_message("EVT", compact_event(rec, p["name"]), "text"))
                 state["offsets"][p["name"]] = new_off
 
             # 指令：只接受老王（同一個 Bot 帳號）發的 CMD
@@ -306,7 +327,7 @@ def main() -> None:
                     ok, out = run_command(cfg, cmd)
                 except Exception as e:  # noqa: BLE001 - 任何錯誤都要回報給老王
                     ok, out = False, f"{type(e).__name__}: {e}"
-                dc.send("ACK " + json.dumps({"id": cmd.get("id"), "ok": ok, "output": out}, ensure_ascii=False))
+                dc.send(fit_message("ACK", {"id": cmd.get("id"), "ok": ok, "output": out}, "output"))
             save_json(STATE_PATH, state)
         except Exception:
             log.exception("迴圈錯誤，10 秒後重試")
