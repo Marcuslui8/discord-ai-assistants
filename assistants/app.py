@@ -40,16 +40,22 @@ def news_source_links(sources: list[dict]) -> str:
     return "、".join(links)
 
 
-def agent_tools(agent: str, settings: Settings) -> list:
+def agent_tools(agent: str, settings: Settings, db: DB | None = None) -> list:
     extra = {"butler": BUTLER_TOOLS, "finance": FINANCE_TOOLS,
              "work": WORK_TOOLS if settings.office_enabled else []}[agent]
-    return common_tools(agent, settings) + extra
+    return common_tools(agent, settings, db) + extra
 HISTORY_LIMIT = {"butler": 20, "finance": 10, "work": 20}  # 財務每次都即時查資料，不需要長歷史
 WEEKDAYS = frozenset(range(5))  # 週一到週五
 RELAY_LIMIT = 2000  # Discord 單則訊息上限；中繼訊息是 JSON，不能截斷
 
 
 ATTACHMENT_REPLY = "（目前還讀不了檔案或圖片，請用文字告訴我。）"
+FINANCE_WELCOME = """👋 我是{name}，你的財務助手。你可以直接跟我說：
+- 持股：「我持有〔美股或台股名稱／代號〕〔股數〕股，平均成本〔均價〕。」
+- 價格警報：「〔股票〕漲到／跌破〔價位〕時通知我。」
+- 波段追蹤：「〔股票〕從高點回落或從低點反彈〔百分比〕時通知我。」
+- 記帳與預算：「幫我記一筆〔類別〕支出〔金額〕元」或「〔類別〕每月預算〔金額〕元」。
+你也可以說「以後你叫〔新名字〕」幫我改名。"""
 
 
 def strip_mentions(text: str, bot_id: int | None) -> str:
@@ -87,7 +93,7 @@ class Assistant:
         intents = discord.Intents.default()
         intents.message_content = True
         self.client = discord.Client(intents=intents)
-        self.brain = Brain(agent, agent_tools(agent, app.settings), app.claude, app.settings)
+        self.brain = Brain(agent, agent_tools(agent, app.settings, app.db), app.claude, app.settings, app.db)
         self.home: discord.TextChannel | None = None
         self.council: discord.TextChannel | None = None
         self.relay: discord.TextChannel | None = None
@@ -99,7 +105,25 @@ class Assistant:
         return ToolContext(self.agent, self.app.db, self.app.settings, self.app.now,
                            self.app.ask_agent if allow_ask else None, self.app.quotes,
                            self.app.office_send if self.relay else None,
-                           self.app.actions if allow_ask else None, self.app.market)
+                           self.app.actions if allow_ask else None, self.app.market,
+                           self.rename_self if allow_ask else None)
+
+    async def rename_self(self, name: str) -> list[str] | None:
+        """Save the name and return failed guild names, or None when no guild is available."""
+        self.app.db.set_kv(f"name:{self.agent}", name)
+        for assistant in self.app.assistants.values():
+            tools = agent_tools(assistant.agent, self.app.settings, self.app.db)
+            assistant.brain.configure(tools, self.app.settings, self.app.db)
+
+        guilds = self.client.guilds
+        failed_guilds = []
+        for guild in guilds:
+            try:
+                await guild.me.edit(nick=name)
+            except Exception:
+                log.exception("Could not update the %s Discord nickname", self.agent)
+                failed_guilds.append(guild.name)
+        return failed_guilds if guilds else None
 
     async def on_ready(self) -> None:
         names = self.app.settings.channels
@@ -111,10 +135,27 @@ class Assistant:
                     self.council = ch
                 elif ch.name == names["relay"] and self.agent == "work" and self.app.settings.office_enabled:
                     self.relay = ch
-        log.info("%s 上線：%s（頻道：%s）", self.app.settings.display(self.agent), self.client.user,
+        log.info("%s 上線：%s（頻道：%s）", self.app.settings.display(self.agent, self.app.db), self.client.user,
                  self.home.name if self.home else "找不到")
         if self.relay:
             await self.catch_up_relay()
+        if self.agent == "finance":
+            await self.welcome_finance()
+
+    async def welcome_finance(self) -> None:
+        async with self.lock:
+            db = self.app.db
+            if self.home is None or db.get_kv("onboarded:finance") is not None:
+                return
+            if db.query("SELECT 1 FROM holdings UNION ALL SELECT 1 FROM trackers UNION ALL SELECT 1 FROM alerts LIMIT 1"):
+                return
+            name = self.app.settings.name(self.agent, db)
+            try:
+                await self.home.send(FINANCE_WELCOME.format(name=name))
+            except Exception:
+                log.exception("Could not send the finance welcome message")
+                return
+            db.set_kv("onboarded:finance", "1")
 
     # ---- AI office 中繼頻道（只有工作助手用，OFFICE_ENABLED=true 時）----
     async def catch_up_relay(self) -> None:
@@ -225,11 +266,11 @@ class App:
         """助手之間溝通：對話公開在助手會議室，被問的助手不能再轉問（避免無限迴圈）。"""
         src, dst = self.assistants[asker], self.assistants[target]
         if src.council:
-            await src.council.send(f"**{self.settings.display(asker)} → {self.settings.display(target)}**：{question}"[:1990])
+            await src.council.send(f"**{self.settings.display(asker, self.db)} → {self.settings.display(target, self.db)}**：{question}"[:1990])
         answer = await dst.brain.think(dst.ctx(allow_ask=False), [],
-                                       f"（{self.settings.display(asker)}在助手會議室問你）{question}")
+                                       f"（{self.settings.display(asker, self.db)}在助手會議室問你）{question}")
         if dst.council:
-            for part in chunks(f"**{self.settings.display(target)}**：{answer}"):
+            for part in chunks(f"**{self.settings.display(target, self.db)}**：{answer}"):
                 await dst.council.send(part)
         return answer
 
@@ -564,7 +605,7 @@ class App:
         lines += ["未完成待辦："] + ([f"- #{t['id']} {t['title']}" + (f"（期限 {t['due_date']}）" if t["due_date"] else "")
                                 for t in open_todos(ctx)] or ["- （沒有）"])
         lines += ["助手本週的 AI 花費（請用一句話帶過）：",
-                  usage_summary(self.db, self.now(), 7, {a: self.settings.display(a) for a in self.assistants})]
+                  usage_summary(self.db, self.now(), 7, {a: self.settings.display(a, self.db) for a in self.assistants})]
         return "\n".join(lines)
 
     async def weekly_report(self) -> None:
@@ -591,13 +632,13 @@ class App:
 
         sections = dict(zip(asks, await asyncio.gather(*(section(a) for a in asks))))
         host = self.assistants["butler"]
-        n = self.settings.names
+        n = {a: self.settings.name(a, self.db) for a in sections}
         summary = await host.brain.think(
             host.ctx(allow_ask=False), [],
             f"今天是週日，你是三人聯合週報的主持人。以下是你、{n['finance']}、{n['work']}各自寫的部分。請寫開場：一句話總結本週，"
             "再列出 2–4 條「跨領域」的具體建議（例如工作截止日與行程的衝突、支出與財務目標的關係、作息與工作量），"
             "最後一句鼓勵。200 字內。\n\n"
-            + "\n\n".join(f"[{self.settings.display(a)}]\n{t}" for a, t in sections.items()),
+            + "\n\n".join(f"[{self.settings.display(a, self.db)}]\n{t}" for a, t in sections.items()),
             allow_tools=False, deep=True, effort="medium", source="report")
 
         week_start = (self.now().date() - timedelta(days=6)).isoformat()

@@ -1,6 +1,6 @@
 # 設定說明
 
-所有設定都在主機的 `.env`（從 [`.env.example`](../.env.example) 複製）。改完後執行：
+主機的環境變數放在 `.env`（從 [`.env.example`](../.env.example) 複製）。改完後執行：
 
 ```bash
 cd ~/butler-agent && docker-compose up -d
@@ -18,12 +18,14 @@ cd ~/butler-agent && docker-compose up -d
 
 | 變數 | 預設 | 說明 |
 |---|---|---|
-| `BUTLER_NAME` | 阿福 | 管家的名字 |
-| `FINANCE_NAME` | 錢董 | 財務助手的名字 |
-| `WORK_NAME` | 老王 | 工作助手的名字 |
+| `BUTLER_NAME` | 阿福 | 管家的預設名字 |
+| `FINANCE_NAME` | 錢董 | 財務助手的預設名字 |
+| `WORK_NAME` | 老王 | 工作助手的預設名字 |
 | `OWNER_TITLE` | 少爺 | 管家怎麼稱呼你（例如：老闆、小姐、主人） |
 
-這裡改的是助手「自稱」與互相稱呼的名字。**Discord 上顯示的名字與頭像**要到 Developer Portal → 你的應用程式 → Bot 修改。
+在 Discord 對該助手說「以後你叫〔新名字〕」即可更改自己與其他助手對它的稱呼。新名字去掉前後空白後須為 1～32 字，且不能與其他助手目前的名字相同。SQLite 會保留新名字，重新啟動後仍優先於 `.env` 的預設名字。若 Discord 伺服器暱稱同步失敗，可手動修改或給 Bot「更改暱稱」權限。
+
+持股由對話建立，例如對財務助手說「我持有〔美股或台股名稱／代號〕〔股數〕股，均價〔均價〕」。
 
 ### 改性格
 

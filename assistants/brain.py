@@ -8,6 +8,7 @@ from datetime import datetime
 import anthropic
 
 from .config import Settings
+from .db import DB
 from .personas import system_prompt
 from . import usage as usage_log
 from .tools import Tool, ToolContext
@@ -40,13 +41,15 @@ class ThinkFailed(Exception):
 
 class Brain:
     def __init__(self, agent: str, tools: list[Tool], client: anthropic.AsyncAnthropic,
-                 settings: Settings | None = None):
+                 settings: Settings | None = None, db: DB | None = None):
         self.agent = agent
-        self.system = system_prompt(agent, settings or Settings())
-        self.tools = {t.name: t for t in tools}
-        # 工具順序固定，系統提示詞固定 → 提示詞快取才會命中
-        self.tool_schemas = [t.schema() for t in tools]
         self.client = client
+        self.configure(tools, settings or Settings(), db)
+
+    def configure(self, tools: list[Tool], settings: Settings, db: DB | None = None) -> None:
+        self.system = system_prompt(self.agent, settings, db)
+        self.tools = {t.name: t for t in tools}
+        self.tool_schemas = [t.schema() for t in tools]
 
     def _record(self, ctx: ToolContext, model: str, usage, *, source: str = "general") -> None:
         try:
@@ -99,6 +102,11 @@ class Brain:
         if mems:
             lines.append("[記憶]")
             lines += [f"- #{m['id']} {m['content']}" + ("（共享）" if m["agent"] == "shared" else "") for m in mems]
+        if self.agent == "finance" and not ctx.db.query(
+            "SELECT 1 FROM holdings UNION ALL SELECT 1 FROM trackers UNION ALL SELECT 1 FROM alerts "
+            "UNION ALL SELECT 1 FROM ledger UNION ALL SELECT 1 FROM budgets LIMIT 1"
+        ):
+            lines.append("[財務狀態] 尚無財務資料，請主動問主人持有哪些股票。")
         return "\n".join(lines)
 
     async def think(self, ctx: ToolContext, history: list[dict], user_text: str, *,
@@ -115,20 +123,19 @@ class Brain:
             {"type": "text", "text": user_text, "cache_control": CACHE},
             {"type": "text", "text": self.context_block(ctx)},
         ]})
-        tools = [s for s in self.tool_schemas if ctx.ask_agent is not None or s["name"] != "ask_agent"]
         settings = ctx.settings
         model = settings.model_deep if deep else settings.model_default
-        system = [{"type": "text", "text": self.system, "cache_control": CACHE}]
 
         texts: list[str] = []
         seen: set[tuple[str, str]] = set()  # 這次 think() 已呼叫過的 (工具, 輸入)
         done: list[str] = []  # 已成功執行的工具（API 中途失敗時要告訴主人）
         for round_no in range(MAX_TOOL_ROUNDS):
             last = round_no == MAX_TOOL_ROUNDS - 1
+            tools = [s for s in self.tool_schemas if ctx.ask_agent is not None or s["name"] != "ask_agent"]
             kwargs = dict(
                 model=model,
                 max_tokens=16000,
-                system=system,
+                system=[{"type": "text", "text": self.system, "cache_control": CACHE}],
                 messages=messages,
                 cache_control=CACHE,
                 output_config={"effort": effort},

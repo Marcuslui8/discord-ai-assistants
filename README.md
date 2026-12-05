@@ -10,11 +10,12 @@
 | 💰 **錢董** (Finance) | Money & markets | Live US + Taiwan stock quotes, portfolio with P&L in TWD, trade log, price alerts, swing tracking (notify on N% drawdown from a high or rebound from a low), technical signals (52-week highs/lows, 60-day MA crosses, volume spikes), dividend calendar with ex-dividend reminders, cash-flow forecast, automatic news lookup on big moves, expense tracking with monthly budgets, pre-market / post-close reports (one-line summary on quiet days) and a monthly spending report |
 | 💼 **老王** (Work) | Projects | Turns your ideas into clear tasks and tracks progress. *Optional:* connects to *AI office* (the author's multi-agent coding system) on your PC to dispatch tasks and get live notifications |
 
-Names, the way the butler addresses you, and report times are all configurable. The assistants speak Traditional Chinese by default.
+The assistants speak Traditional Chinese by default. To rename one, tell it in Discord, for example, “以後你叫〔新名字〕.” The name is saved in SQLite and takes precedence over the default in `.env`.
 
 ## Highlights
 
-- **Talk naturally** — "明天下午三點跟客戶開會", "午餐 150", "NVDA 跌破 130 通知我".
+- **Talk naturally** — "明天下午三點跟客戶開會", "午餐 150", "〔股票〕跌破〔價位〕通知我".
+- **Set up your portfolio in chat** — Tell the finance assistant each US or Taiwan stock's name or ticker, share count, and average cost. If holdings, swing trackers, and price alerts are all empty on startup, it sends a one-time welcome message in the finance channel.
 - **Scheduled reports** — morning brief, market reports, and a **joint weekly report** every Sunday where all three assistants write their part and the butler adds cross-domain advice.
 - **Assistants collaborate** — each one can ask the others for help; the conversation is visible in a shared `#助手會議室` channel.
 - **Long-term memory** — they remember your preferences and goals.

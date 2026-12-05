@@ -116,6 +116,7 @@ def test_weekly_report_posts_sections_and_saves_to_notion():
     object.__setattr__(s, "db_path", ":memory:")
     object.__setattr__(s, "owner_id", 42)
     app = App(s)
+    app.db.set_kv("name:finance", "新財務助手")
     app.now = lambda: NOW
     sent, prompts = [], []
     for name, a in app.assistants.items():
@@ -123,6 +124,8 @@ def test_weekly_report_posts_sections_and_saves_to_notion():
 
         async def think(ctx, history, text, _name=name, **kw):
             prompts.append((_name, kw.get("deep", False)))
+            if kw.get("deep"):
+                assert "新財務助手" in text
             return f"{_name} 的內容"
         a.brain.think = think
     saved = {}
@@ -136,6 +139,7 @@ def test_weekly_report_posts_sections_and_saves_to_notion():
     assert [n for n, _ in sent] == ["butler", "butler", "finance", "work", "butler"]
     assert sent[0][1].startswith("<@42> 📰 **週報 2026-11-30 ～ 2026-12-06**")
     assert "finance 的內容" in saved["body"] and "notion.so/weekly" in sent[-1][1]
+    assert "財務（新財務助手）" in saved["body"]
 
 
 def test_run_now_tool():

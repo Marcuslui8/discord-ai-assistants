@@ -46,6 +46,7 @@
 3. 左側「**OAuth2**」→「OAuth2 URL Generator」：
    - Scopes 勾 `bot`。
    - Bot Permissions 勾：`View Channels`、`Send Messages`、`Read Message History`、`Embed Links`、`Attach Files`。
+   - 若希望助手改名時也能同步伺服器暱稱，加勾 `Change Nickname`（更改暱稱）。
    - 複製最下面的網址，用瀏覽器打開 → 選你的伺服器 → 授權。
 
 ## 步驟 4：申請 Anthropic API Key
@@ -129,11 +130,11 @@ docker-compose logs -f
 - 「提醒我週五前繳電話費」
 - 「這週有什麼行程？」
 
-在 `#財務`：
+在 `#財務` 用對話建立持股。這些句子是範例，請換成你的美股或台股名稱／代號、股數與均價。持股、波段追蹤與價格警報都空白時，財務助手會在上線後發一次歡迎訊息。
 
 - 「我的目標是 3 年存到 100 萬」
-- 「我持有 NVDA 10 股，均價 120；台積電 1000 股，均價 900」
-- 「NVDA 跌破 130 通知我」
+- 「我持有〔股票〕〔股數〕股，均價〔均價〕」
+- 「〔股票〕跌破〔價位〕通知我」
 - 「午餐 150」、「餐飲預算每月 6000」、「這個月花了多少？」
 
 在 `#助手會議室` @管家：「請問財務那邊我的存錢目標是什麼？」看他們互相溝通。
@@ -172,4 +173,4 @@ docker-compose logs -f
 立刻重設：Discord Developer Portal → Bot → Reset Token；Anthropic Console → API Keys 刪除舊的、建立新的。更新 `.env` 後執行 `docker-compose up -d --force-recreate`。
 
 **想換掉助手的名字或稱呼**
-見 [CONFIGURATION.md](CONFIGURATION.md#助手名字與稱呼)。Discord 上顯示的名字和頭像要另外在 Developer Portal 改。
+直接對該助手說「以後你叫〔新名字〕」。對話中設定的名字會保留，`.env` 提供預設名字。若暱稱同步失敗，可以手動更改伺服器暱稱，或給 Bot「更改暱稱」權限。[名字與稱呼設定](CONFIGURATION.md#助手名字與稱呼)

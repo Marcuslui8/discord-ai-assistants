@@ -1,7 +1,10 @@
 """三位助手共用的工具：長期記憶、詢問其他助手。"""
 from __future__ import annotations
 
+from unicodedata import category
+
 from ..config import Settings
+from ..db import DB
 from .base import Tool, ToolContext
 
 AGENTS = ("butler", "finance", "work")
@@ -22,7 +25,7 @@ def forget(ctx: ToolContext, memory_id: int) -> str:
 
 def api_usage(ctx: ToolContext, days: int = 7) -> str:
     from ..usage import summary
-    return summary(ctx.db, ctx.now(), days, {a: ctx.settings.display(a) for a in AGENTS})
+    return summary(ctx.db, ctx.now(), days, {a: ctx.settings.display(a, ctx.db) for a in AGENTS})
 
 
 def load_memories(ctx: ToolContext, limit: int = 60) -> list[dict]:
@@ -42,14 +45,32 @@ async def ask_agent(ctx: ToolContext, target: str, question: str) -> str:
     return await ctx.ask_agent(target, question, ctx.agent)
 
 
-def common_tools(agent: str, settings: Settings | None = None) -> list[Tool]:
+async def rename_self(ctx: ToolContext, name: str) -> str:
+    if any(category(char) in {"Cc", "Zl", "Zp"} for char in name):
+        return "名字不能包含換行、定位字元（Tab）或其他控制字元。"
+    name = name.strip()
+    if not 1 <= len(name) <= 32:
+        return "名字去掉前後空白後須為 1～32 字。"
+    if any(name == ctx.settings.name(a, ctx.db) for a in AGENTS if a != ctx.agent):
+        return "這個名字已由其他助手使用。"
+    if ctx.rename_self is None:
+        return "請主人直接在 Discord 對我提出改名要求。"
+    failed_guilds = await ctx.rename_self(name)
+    reply = f"已改名為「{name}」。"
+    if failed_guilds or failed_guilds is None:
+        guilds = f"（{'、'.join(failed_guilds)}）" if failed_guilds else ""
+        reply += f"Discord 暱稱沒改成功{guilds}，可以到伺服器設定手動改，或給 Bot「更改暱稱」權限。"
+    return reply
+
+
+def common_tools(agent: str, settings: Settings | None = None, db: DB | None = None) -> list[Tool]:
     """每位助手的共用工具；ask_agent 只列出「其他」助手，避免問自己。"""
     settings = settings or Settings()
     others = [a for a in AGENTS if a != agent]
     ask = Tool(
         "ask_agent",
         "詢問或通知另一位助手（不是 AI office）。"
-        + "，".join(f"{a}={settings.display(a)}（{SPECIALTY[a]}）" for a in others) + "。對話會公開在助手會議室。",
+        + "，".join(f"{a}={settings.display(a, db)}（{SPECIALTY[a]}）" for a in others) + "。對話會公開在助手會議室。",
         {"target": {"type": "string", "enum": others},
          "question": {"type": "string", "description": "要問或要交代的事，寫清楚背景"}},
         ["target", "question"],
@@ -59,6 +80,9 @@ def common_tools(agent: str, settings: Settings | None = None) -> list[Tool]:
 
 
 COMMON_TOOLS = [
+    Tool("rename_self", "主人要求改名時，設定自己的新名字。",
+         {"name": {"type": "string", "description": "自己的新名字，去掉前後空白後須為 1～32 字"}},
+         ["name"], rename_self),
     Tool("api_usage", "查詢 Claude API 的用量與估計花費（每位助手、本月至今、整月預估）。",
          {"days": {"type": "integer", "description": "最近幾天，預設 7"}}, [], api_usage),
     Tool(

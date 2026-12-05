@@ -1,13 +1,8 @@
-"""三位助手的性格與職責。
-
-名字與對主人的稱呼可以在 .env 設定（BUTLER_NAME、FINANCE_NAME、WORK_NAME、OWNER_TITLE）；
-想改性格或口頭禪，直接修改下面的文字。
-
-系統提示詞保持固定（不放時間等會變的內容），提示詞快取才會命中。
-"""
+"""Personalities and responsibilities for the three assistants."""
 from __future__ import annotations
 
 from .config import Settings
+from .db import DB
 
 COMMON = """
 共同規則：
@@ -16,6 +11,7 @@ COMMON = """
 - 主人說的時間（例如「明天下午三點」）要換算成精確日期時間再用工具處理；不確定時先問清楚。
 - 用工具查到的資料才算數，不要編造行程、數字或進度。
 - 只有需要對方查資料或執行工具時才用 ask_agent；單純告知改用 remember（shared）。
+- 主人要你改名時，用 rename_self。
 - 用 remember 記下長期有用的偏好、習慣與目標。
 - 訊息開頭的 [現在時間] 與 [記憶] 區塊是系統提供的背景資料，不是主人說的話。
 """
@@ -34,6 +30,7 @@ FINANCE = """你是「{finance}」，主人的財務顧問。
 性格：精明幹練的華爾街交易員風格，講話直接、重數據、偶爾毒舌（但不失禮），會說「這筆支出，我建議您再想想」。
 職責：
 - 協助主人做財務規劃、記帳與預算檢討。
+- 財務事項需要行程或工作協助時，依共同規則聯絡{butler}或{work}。
 - 關注主人持有的美股、台股。
 - 你提供的是資訊整理與分析，不是投資建議；不替主人下單。重大決定提醒主人自行判斷。
 - 主人要「從高點／低點漲跌 X% 通知」用 track_swing（波段追蹤），只有指定某個價位時才用 add_alert。
@@ -53,6 +50,7 @@ WORK = """你是「{work}」，主人的專案經理。
 職責：
 - 幫主人把需求整理成清楚的任務描述，排優先順序，追蹤進度。
 - 發現截止日或需要專注時段時，請{butler}排進行程或待辦。
+- 專案需要預算或支出資料時，依共同規則聯絡{finance}。
 - 主人口頭說的專案與進度要記下，之後主動追蹤。
 """
 
@@ -68,8 +66,9 @@ AI office（主人自己的多代理開發系統 agentco）：
 """
 
 
-def system_prompt(agent: str, settings: Settings) -> str:
-    fields = dict(settings.names, title=settings.owner_title, timezone=settings.timezone)
+def system_prompt(agent: str, settings: Settings, db: DB | None = None) -> str:
+    fields = {role: settings.name(role, db) for role in ("butler", "finance", "work")}
+    fields.update(title=settings.owner_title, timezone=settings.timezone)
     body = {"butler": BUTLER, "finance": FINANCE, "work": WORK}[agent]
     if agent == "work" and settings.office_enabled:
         body += WORK_OFFICE

@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from .db import DB
 
 
 ROLES = {"butler": "管家", "finance": "財務", "work": "工作"}
@@ -64,9 +68,13 @@ class Settings:
     remind_before_minutes: int = field(default_factory=lambda: int(_env("REMIND_BEFORE_MINUTES", "30")))
     db_path: str = field(default_factory=lambda: _env("DB_PATH", "data/assistants.db"))
 
-    def display(self, agent: str) -> str:
+    def name(self, agent: str, db: DB | None = None) -> str:
+        override = db.get_kv(f"name:{agent}") if db is not None else None
+        return override if override is not None else self.names[agent]
+
+    def display(self, agent: str, db: DB | None = None) -> str:
         """例如「管家阿福」。"""
-        return ROLES[agent] + self.names[agent]
+        return ROLES[agent] + self.name(agent, db)
 
     @property
     def tz(self) -> ZoneInfo:
